@@ -97,6 +97,7 @@ class GPUInstanceResources(BaseModel):
     """
 
     model_config = ConfigDict(
+        extra="forbid",
         alias_generator=pydantic_camel_case_generator,
         populate_by_name=True,
     )

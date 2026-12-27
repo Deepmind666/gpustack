@@ -833,6 +833,17 @@ class ClusterOps:
         """
         return await self._read(_INSTANCE, name)
 
+    async def read_instance_pod(self, name: str) -> Optional[dict]:
+        try:
+            pod = await client.CoreV1Api(self.api_client).read_namespaced_pod(
+                name=name, namespace=self.org_namespace
+            )
+            return self.api_client.sanitize_for_serialization(pod)
+        except client.exceptions.ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+
     async def create_instance(self, body: dict, ignore_existed: bool = True) -> dict:
         """
         Create the instance in the cluster from a full CR body
@@ -867,6 +878,17 @@ class ClusterOps:
         instance is gone.
         """
         body = {**spec, "stop": False} if spec is not None else {"stop": False}
+        if spec and "type" in spec:
+            # Clear resource fields omitted by the full spec update.
+            body["resources"] = {
+                "cpu": None,
+                "ram": None,
+                "accelerator": None,
+                "acceleratorSlicedMemoryPercentage": None,
+                "acceleratorSlicedCoresPercentage": None,
+                "acceleratorPartitionedProfile": None,
+                **(spec.get("resources") or {}),
+            }
         return await self._patch_spec(_INSTANCE, name, body)
 
     async def delete_instance(self, name: str) -> bool:

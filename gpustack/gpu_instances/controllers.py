@@ -16,6 +16,7 @@ from gpustack.config.config import (
     Config,
 )
 from gpustack.gpu_instances import gateway_client
+from gpustack.gpu_instances.resources import admission_rejection
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
@@ -718,6 +719,8 @@ class GPUInstanceController:
             if not fresh.matches_launch(created):
                 raise ValueError("Worker instance belongs to a different launch")
         except Exception as e:
+            if reason := admission_rejection(e):
+                raise _InstanceAssetsError(self.PHASE_STOPPED, reason) from e
             logger.exception(f"Failed to create worker-side instance for {fresh.name}")
             raise _InstanceAssetsError(
                 self.PHASE_CREATE_FAILED,
@@ -894,7 +897,20 @@ class GPUInstanceController:
             patched = await ops.start_instance(
                 fresh.name, spec=fresh.convert_to_kuberes()["spec"]
             )
-        except Exception:
+        except Exception as exc:
+            if (reason := admission_rejection(exc)) and read.get("spec", {}).get(
+                "stop"
+            ):
+                await self._write_status(
+                    session,
+                    fresh,
+                    GPUInstanceStatus(
+                        phase=self.PHASE_STOPPED,
+                        phase_message=reason,
+                        namespace=ops.org_namespace,
+                    ),
+                )
+                return
             logger.exception(f"Failed to start worker-side instance for {fresh.name}")
             await self._write_phase_message(
                 session,
