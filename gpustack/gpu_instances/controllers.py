@@ -719,13 +719,6 @@ class GPUInstanceController:
                 f"Failed to create worker-side instance: {e}",
             )
 
-    @staticmethod
-    async def _ops_delete_instance_and_assets(ops: ClusterOps, name: str) -> None:
-        """Delete the instance's worker-side Instance CR and SSH public key
-        (both idempotent — a missing object is a no-op)."""
-        await ops.delete_instance(name)
-        await ops.delete_ssh_public_key(name)
-
     async def _reconcile_instance(  # noqa: C901
         self,
         iid: Any,
@@ -947,7 +940,7 @@ class GPUInstanceController:
         ops: ClusterOps,
         cluster: Cluster,
     ):
-        """Tear the worker side down; delete the row once the CR is gone.
+        """Release the row once the Instance CR and its SSH key are gone.
 
         The cluster may be out of reach. The server reaches it through its own
         apiserver proxy, which serves the downstream API through a READY worker
@@ -956,10 +949,8 @@ class GPUInstanceController:
         row that stays in Deleting keeps the instance's name reserved and tells
         the user nothing.
 
-        So the row waits for the cluster to come back instead of failing. What
-        this method owns is telling the two apart: "the custom resource is
-        gone" ends the deletion, while "the cluster did not answer" only
-        pauses it.
+        A missing Instance still allows SSH key cleanup. A failed read
+        pauses deletion until the cluster can be reached again.
         """
         reason = await self._cluster_unreachable_reason(session, cluster)
         if reason is not None:
@@ -1002,11 +993,23 @@ class GPUInstanceController:
                 self._read_failed_reason(e),
             )
             return
+
+        try:
+            if read is not None:
+                await ops.delete_instance(fresh.name)
+            # The key is provisioned before the Instance, so even a rejected
+            # create can leave one behind. Deleting an absent key is a no-op.
+            await ops.delete_ssh_public_key(fresh.name)
+        except Exception:
+            logger.exception(f"Failed to delete worker-side assets for {fresh.name}")
+            await self._write_phase_message(
+                session,
+                fresh,
+                "Failed to delete worker-side instance assets, will retry",
+            )
+            raise
+
         if read is None:
-            # CR gone — release a template PV opted into release_with_instance,
-            # then hard-delete the row. The release says so: the other two paths
-            # that release a row both warn, and the release that can leave a
-            # custom resource behind must not be the silent one.
             logger.info(
                 "GPU instance %s (id=%s): its custom resource is gone, releasing "
                 "the row",
@@ -1016,16 +1019,6 @@ class GPUInstanceController:
             await self._release_row(session, fresh)
             return
 
-        try:
-            await self._ops_delete_instance_and_assets(ops, fresh.name)
-        except Exception:
-            logger.exception(f"Failed to delete worker-side instance for {fresh.name}")
-            await self._write_phase_message(
-                session,
-                fresh,
-                "Failed to delete worker-side instance, will retry",
-            )
-            raise
         # The cluster answered and the delete landed, so the hold — if there was
         # one — is over, and its message with it. Ending the hold here and not
         # after the read keeps the window honest for a cluster that comes back

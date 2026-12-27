@@ -38,6 +38,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstancePersistentVolumeTemplate,
     GPUInstancePhase,
     GPUInstanceSpec,
+    GPUInstanceSSHPublicKeyReference,
     GPUInstanceStatus,
     GPUInstanceVolume,
 )
@@ -45,6 +46,10 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
+)
+from gpustack.schemas.gpu_instance_ssh_public_keys import (
+    GPUInstanceSSHPublicKey,
+    GPUInstanceSSHPublicKeySpec,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import Event, EventType
@@ -88,6 +93,7 @@ async def engine():
     e = create_async_engine("sqlite+aiosqlite://")
     async with e.begin() as conn:
         await conn.run_sync(GPUInstance.__table__.create)
+        await conn.run_sync(GPUInstanceSSHPublicKey.__table__.create)
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
         await conn.run_sync(Worker.__table__.create)
         await conn.run_sync(Principal.__table__.create)
@@ -492,20 +498,86 @@ async def test_deleting_tears_down_and_requeues_while_cr_present(engine, control
 
     await controller._reconcile_instance(1, {})
 
-    ops.delete_instance.assert_awaited_once()
-    ops.delete_ssh_public_key.assert_awaited_once()
+    ops.delete_instance.assert_awaited_once_with("gi-1")
+    ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
     assert _requeued(controller) == 1
     assert (await _get(engine)) is not None  # row not yet deleted
 
 
 @pytest.mark.asyncio
-async def test_deleting_deletes_row_when_cr_gone(engine, controller):
-    await _seed(engine, phase=GPUInstancePhase.DELETING)
-    _with_ops(controller, FakeOps(read_return=None))
+async def test_deleting_rejected_instance_preserves_saved_ssh_key(engine, controller):
+    await _seed(
+        engine,
+        spec=GPUInstanceSpec(
+            type_="cpu",
+            image="busybox",
+            ssh_public_keys=[GPUInstanceSSHPublicKeyReference(name="saved-key")],
+        ),
+    )
+    async with AsyncSession(engine) as session:
+        session.add(
+            GPUInstanceSSHPublicKey(
+                id=1,
+                owner_principal_id=1,
+                name="saved-key",
+                spec=GPUInstanceSSHPublicKeySpec(data="test-key"),
+            )
+        )
+        await session.commit()
+    ops = _with_ops(controller, FakeOps(read_return=None))
+    ops.create_instance.side_effect = client.exceptions.ApiException(status=422)
+    await controller._reconcile_instance(1, {})
+    ops.upsert_ssh_public_key.assert_awaited_once_with(
+        name="gi-1", spec={"data": "test-key"}
+    )
+    async with AsyncSession(engine) as session:
+        row = await GPUInstance.one_by_id(session, 1)
+        assert row.status.phase == GPUInstancePhase.CREATE_FAILED
+        row.status = GPUInstanceStatus(phase=GPUInstancePhase.DELETING)
+        await session.commit()
 
     await controller._reconcile_instance(1, {})
 
-    assert (await _get(engine)) is None  # hard-deleted
+    ops.delete_instance.assert_not_awaited()
+    ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
+    assert await _get(engine) is None
+    async with AsyncSession(engine) as session:
+        key = await GPUInstanceSSHPublicKey.one_by_id(session, 1)
+        assert key.spec.data == "test-key"
+
+
+@pytest.mark.asyncio
+async def test_deleting_finishes_when_cr_and_ssh_key_are_gone(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.DELETING)
+    ops = _with_ops(controller, FakeOps(read_return=None))
+    ops.delete_ssh_public_key.return_value = False
+
+    await controller._reconcile_instance(1, {})
+    assert await _get(engine) is None
+    await controller._reconcile_instance(1, {})
+    ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
+
+
+@pytest.mark.asyncio
+async def test_deleting_retries_ssh_cleanup_before_releasing_volume(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.DELETING, spec=_template_volume_spec())
+    await _seed_pv(engine)
+    ops = _with_ops(controller, FakeOps(read_return=None))
+    ops.delete_ssh_public_key.side_effect = [TimeoutError(), False]
+
+    with pytest.raises(TimeoutError):
+        await controller._reconcile_instance(1, {})
+
+    row = await _get(engine)
+    assert row.status.phase == GPUInstancePhase.DELETING
+    assert "will retry" in row.status.phase_message
+    assert not (await _get_pv(engine)).is_deleting()
+
+    # A timed-out delete may have succeeded on the worker.
+    await controller._reconcile_instance(1, {})
+    assert ops.delete_ssh_public_key.await_count == 2
+    assert await _get(engine) is None
+    assert (await _get_pv(engine)).is_deleting()
 
 
 @pytest.mark.asyncio
@@ -556,7 +628,7 @@ async def test_deleting_holds_when_the_read_fails(engine, controller):
     # proxy could not serve the call, so the cluster is out of reach for now.
     # The row waits instead of failing — a failed reconcile is retried forever.
     await _seed(engine, phase=GPUInstancePhase.DELETING)
-    _with_ops(
+    ops = _with_ops(
         controller,
         FakeOps(
             read_side_effect=client.exceptions.ApiException(
@@ -567,6 +639,7 @@ async def test_deleting_holds_when_the_read_fails(engine, controller):
 
     await controller._reconcile_instance(1, {})
 
+    ops.delete_ssh_public_key.assert_not_awaited()
     row = await _get(engine)
     assert row is not None
     assert row.status.phase == GPUInstancePhase.DELETING
