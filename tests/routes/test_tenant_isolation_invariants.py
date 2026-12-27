@@ -98,6 +98,8 @@ AUDITED_SPECIALIZED_TENANT_TABLES: FrozenSet[str] = frozenset(
         # Read-only SQL views (scoped via dedicated visibility queries).
         "gpu_devices_view",
         "non_admin_user_models",
+        # Internal workspace reservations, no CRUD endpoint.
+        "personal_volume_bindings",
         # Internal authentication table (never exposed through CRUD routes).
         "user_passwords",
     }

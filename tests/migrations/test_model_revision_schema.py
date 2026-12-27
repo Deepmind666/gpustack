@@ -9,6 +9,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.schema import CreateTable
 
+from gpustack.schemas import GPUInstancePersistentVolume
+
 
 @pytest.fixture
 def migration(monkeypatch):
@@ -272,7 +274,8 @@ def test_v24_uses_one_revision_after_monitoring():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    assert scripts.get_heads() == ["b6e37a509d24"]
+    assert scripts.get_heads() == ["7db18c6f235a"]
+    assert scripts.get_revision("7db18c6f235a").down_revision == "b6e37a509d24"
     assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
 
@@ -418,6 +421,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
         pd_config = {"mode": "vllm-nixl"}
         with engine.begin() as connection:
             metadata.create_all(connection)
+            connection.execute(CreateTable(GPUInstancePersistentVolume.__table__))
             connection.execute(
                 models.insert(),
                 [
@@ -447,7 +451,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 connection.execute(
                     sa.text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "b6e37a509d24"
+                == "7db18c6f235a"
             )
             inspector = sa.inspect(connection)
             assert "router_image_sources" in inspector.get_table_names()
@@ -510,6 +514,7 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         )
         with engine.begin() as connection:
             metadata.create_all(connection)
+            connection.execute(CreateTable(GPUInstancePersistentVolume.__table__))
         # The bundle runs from the previous release's head: the tables are
         # already there, and it must only add what they lack.
         command.stamp(config, "f8c4a291bd65")
