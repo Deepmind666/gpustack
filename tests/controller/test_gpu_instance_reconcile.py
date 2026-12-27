@@ -18,6 +18,7 @@ with ``add_rate_limited`` and resets on success.
 
 import asyncio
 import logging
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -29,7 +30,11 @@ from kubernetes_asyncio import client
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.gpu_instances.controllers import GPUInstanceController, _TRANSPORT_ERRORS
+from gpustack.gpu_instances.controllers import (
+    GPUInstanceController,
+    _InstanceAssetsError,
+    _TRANSPORT_ERRORS,
+)
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.gpu_instances import (
@@ -267,6 +272,12 @@ def _requeued(controller) -> int:
 
 
 # --- creating -------------------------------------------------------------- #
+
+
+def test_copying_asset_error_preserves_phase_and_message():
+    error = copy(_InstanceAssetsError(GPUInstancePhase.CREATE_FAILED, "rejected"))
+    assert error.phase == GPUInstancePhase.CREATE_FAILED
+    assert error.message == str(error) == "rejected"
 
 
 @pytest.mark.asyncio

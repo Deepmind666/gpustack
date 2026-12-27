@@ -179,9 +179,12 @@ class _InstanceAssetsError(Exception):
     """
 
     def __init__(self, phase: str, message: str):
-        super().__init__(message)
+        super().__init__(phase, message)
         self.phase = phase
         self.message = message
+
+    def __str__(self) -> str:
+        return self.message
 
 
 class _InstanceOps(NamedTuple):
