@@ -4,6 +4,7 @@ from typing import Optional, ClassVar, Dict, List
 
 from pydantic import ConfigDict, BaseModel
 from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
+from sqlalchemy import ForeignKeyConstraint, Index
 from sqlmodel import SQLModel, Field
 
 from gpustack.mixins import BaseModelMixin
@@ -137,6 +138,7 @@ class GPUInstancePersistentVolume(
 
     __tablename__ = 'gpu_instance_persistent_volumes'
     __table_args__ = (
+        Index("uq_gpu_volume_id_owner", "id", "owner_principal_id", unique=True),
         # Enforce unique constraint on (owner_principal_id, name) to ensure
         # each principal can only have one key with a given name.
         # This allows different principals to have keys with the same name,
@@ -149,7 +151,7 @@ class GPUInstancePersistentVolume(
     )
     id: Optional[int] = Field(default=None, primary_key=True)
 
-    # Record the creator of the GPU instance persistent volume for auditing and ownership purposes.
+    # Record the creator for auditing.
     creator_id: Optional[int] = Field(
         default=None,
         sa_column=Column(
@@ -209,6 +211,30 @@ class GPUInstancePersistentVolume(
             self.status is not None
             and self.status.phase == GPUInstancePersistentVolumePhase.DELETING
         )
+
+
+class PersonalVolumeBinding(SQLModel, table=True):
+    """A personal workspace reservation. A null volume id reserves an empty slot."""
+
+    __tablename__ = "personal_volume_bindings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["persistent_volume_id", "owner_principal_id"],
+            [
+                "gpu_instance_persistent_volumes.id",
+                "gpu_instance_persistent_volumes.owner_principal_id",
+            ],
+            ondelete="CASCADE",
+        ),
+    )
+
+    owner_principal_id: int = Field(
+        foreign_key="principals.id", ondelete="CASCADE", primary_key=True
+    )
+    cluster_id: int = Field(
+        foreign_key="clusters.id", ondelete="CASCADE", primary_key=True
+    )
+    persistent_volume_id: Optional[int] = Field(default=None, unique=True)
 
 
 class GPUInstancePersistentVolumeUpdate(GPUInstancePersistentVolumeBase):
