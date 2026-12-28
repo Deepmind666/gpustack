@@ -66,3 +66,22 @@ The controller checks the stored references, namespace, type, NFS path and
 claim UID before adoption. It leaves unselected volumes and instances in
 place. Remove the file after verifying the binding. Missing claims for
 existing volumes require operator investigation.
+
+### Readiness before launch
+
+`GET /v2/personal-work-volumes/{cluster_id}/readiness` requires a personal
+session and cluster access. A managed workspace needs an available worker
+claim and a successful storage-side quota and multi-node write check.
+After these checks, atomically install
+`<cluster_id>-<owner_principal_id>-<volume_id>.json` in the evidence directory.
+Include the six choice fields above and three additional fields. Set
+`limit_bytes` to the measured integer limit, `verified_at` to the UTC Unix
+timestamp in whole seconds, and `shared_write` to the observed boolean result.
+Each verification is valid for 24 hours. Remove evidence immediately when
+revoking access or changing storage. Keep the directory outside user mounts.
+
+When ready, omit `spec.volume` and use `spec.volumeMount: /workspace` on
+instance creation. The response carries the assigned persistent reference.
+Several instances belonging to the same user can share it. Stopped instance
+edits and starts must retain this exact reference. The controller checks
+the claim again before launch. A missing or changed claim blocks launch.

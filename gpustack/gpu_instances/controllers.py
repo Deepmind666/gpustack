@@ -15,7 +15,10 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.config.config import (
     Config,
 )
+from gpustack.api.exceptions import HTTPException
 from gpustack.gpu_instances import gateway_client
+from gpustack.gpu_instances.workspace_gate import enforce
+from gpustack.gpu_instances.workspaces import configured
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
@@ -649,7 +652,13 @@ class GPUInstanceController:
                 pv_name = volume.persistent.name
             elif volume.persistent_template is not None:
                 pv_name = volume.persistent_template.name
-        if pv_name is not None:
+        policy = configured()
+        managed = (
+            policy
+            and policy.cluster_id == fresh.cluster_id
+            and principal_identifier == f"user-{fresh.owner_principal_id}"
+        )
+        if pv_name is not None and not managed:
             pv = await GPUInstancePersistentVolume.first_by_fields(
                 session,
                 fields={
@@ -758,6 +767,14 @@ class GPUInstanceController:
             ops = built.ops
             principal_identifier = built.principal_identifier
             async with ops:
+                if fresh.is_creating() or fresh.is_starting():
+                    try:
+                        await enforce(session, None, fresh, ops=ops)
+                    except HTTPException as exc:
+                        # No downstream writes until the original claim is verified.
+                        await self._write_phase_message(session, fresh, exc.message)
+                        self._requeue_after(fresh, self._transitioning_interval)
+                        return
                 # Update referenced SSH public keys if needed.
                 if (
                     not fresh.is_deleting()

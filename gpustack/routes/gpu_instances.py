@@ -32,6 +32,7 @@ Route → target phase:
 
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Union
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends
 from sqlmodel import select
@@ -53,6 +54,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
 from gpustack.routes.gpu_instances_helper import (
@@ -251,6 +253,8 @@ async def update_gpu_instance(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
@@ -381,6 +385,9 @@ async def _validate_create_obj(
     """
 
     validate_k8s_object_name(create_obj.name)
+    managed_id = await enforce(session, ctx, create_obj, create=True)
+    if managed_id is not None:
+        return managed_id
 
     return await _resolve_volume(
         session,
@@ -676,7 +683,10 @@ async def _build_update_source(
             source["spec"] = new_spec
             return source
 
-        if new_spec.volume == existing_obj.spec.volume:
+        managed_id = await enforce(session, ctx, existing_obj, edit=new_spec)
+        if managed_id is not None:
+            persistent_volume_id = managed_id
+        elif new_spec.volume == existing_obj.spec.volume:
             persistent_volume_id = existing_obj.persistent_volume_id
         else:
             persistent_volume_id = await _resolve_volume(
@@ -760,6 +770,8 @@ async def _transition_to_phase(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
@@ -782,7 +794,11 @@ async def _transition_to_phase(
                 ),
             )
 
+        await enforce(session, ctx, ret)
+
     source = _build_update_phase_source(ret, target_phase)
+    if action == "start":
+        source["run_id"] = uuid4().hex
 
     async with handle_error(message=fail_message):
         await ret.update(
