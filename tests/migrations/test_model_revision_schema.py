@@ -275,6 +275,9 @@ def test_single_head_includes_personal_bindings_after_v24():
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
     head = scripts.get_current_head()
+    assert head == "bd310daa1874"
+    assert scripts.get_revision("bd310daa1874").down_revision == "9320a8c533c1"
+    assert scripts.get_revision("9320a8c533c1").down_revision == "7db18c6f235a"
     chain = scripts.iterate_revisions(head, "b6e37a509d24")
     assert "7db18c6f235a" in {step.revision for step in chain}
     assert scripts.get_revision("7db18c6f235a").down_revision == "b6e37a509d24"
@@ -448,6 +451,9 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
             metadata.create_all(connection)
             connection.execute(CreateTable(GPUInstancePersistentVolume.__table__))
             connection.execute(
+                sa.text("CREATE TABLE gpu_instances (id INTEGER PRIMARY KEY)")
+            )
+            connection.execute(
                 models.insert(),
                 [
                     {"id": 1, "disaggregation": pd_config},
@@ -540,6 +546,9 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         with engine.begin() as connection:
             metadata.create_all(connection)
             connection.execute(CreateTable(GPUInstancePersistentVolume.__table__))
+            connection.execute(
+                sa.text("CREATE TABLE gpu_instances (id INTEGER PRIMARY KEY)")
+            )
         # The bundle runs from the previous release's head: the tables are
         # already there, and it must only add what they lack.
         command.stamp(config, "f8c4a291bd65")

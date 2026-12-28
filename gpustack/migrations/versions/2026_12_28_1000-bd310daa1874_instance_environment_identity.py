@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from gpustack.migrations.utils import column_exists, index_exists
 
 revision = 'bd310daa1874'
-down_revision = '7db18c6f235a'
+down_revision = '9320a8c533c1'
 branch_labels = None
 depends_on = None
 
