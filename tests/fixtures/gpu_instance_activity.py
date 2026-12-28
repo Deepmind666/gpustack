@@ -56,3 +56,18 @@ def quiet(run, end=NOW):
         Compute(run, end - MINUTE, end, {"a": 0, "b": 0}, 0, 0, 0, True, False),
         Access(run, end - MINUTE, end, covered=True),
     )
+
+
+async def idle_engine():
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.gpu_instances import GPUInstanceIdleRecord
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(GPUInstance.__table__.create)
+        await conn.run_sync(GPUInstanceIdleRecord.__table__.create)
+    async with AsyncSession(engine) as session:
+        session.add(instance())
+        await session.commit()
+    return engine
