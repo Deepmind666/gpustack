@@ -202,11 +202,13 @@ async def test_spec_edit_stopped_unchanged_volume_keeps_fk(engine):
     [
         "20Gi",
         "14Gi",
-        "15G",
         "16106127361",
-        "bad",
+        "15.0000000000000000000000000000001Gi",
+        "NaN",
+        "invalid",
         "1_5Gi",
-        "15.000000000000000000001Gi",
+        "15 Gi",
+        " 15Gi",
     ],
 )
 async def test_spec_edit_stopped_rejects_ephemeral_resize(engine, capacity):
@@ -215,6 +217,18 @@ async def test_spec_edit_stopped_rejects_ephemeral_resize(engine, capacity):
     spec.volume.ephemeral.capacity = capacity
     with pytest.raises(InvalidException):
         await _build(engine, GPUInstanceUpdate(spec=spec), await _row(engine))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", ["15360Mi", "16106127360", "1.610612736e10"])
+async def test_spec_edit_stopped_keeps_equivalent_ephemeral_quantity(engine, capacity):
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    spec = _ephemeral_spec(image="busybox:2")
+    spec.volume.ephemeral.capacity = capacity
+    source = await _build(engine, GPUInstanceUpdate(spec=spec), await _row(engine))
+    assert source["spec"].image == "busybox:2"
+    assert source["spec"].volume.ephemeral.capacity == "15Gi"
+    assert source["persistent_volume_id"] is None
 
 
 @pytest.mark.asyncio

@@ -30,14 +30,14 @@ Route → target phase:
     PUT    /{id}/start  → Starting   (only from Stopped)
 """
 
+import re
 from contextlib import asynccontextmanager
 from decimal import DecimalException, Inexact, localcontext
-import re
 from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header
-from kubernetes.utils.quantity import parse_quantity
+from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -663,7 +663,8 @@ def _build_create_source(
 
 
 def _same_capacity(original: str, requested: str) -> bool:
-    # Decimal also accepts whitespace and digit separators that Kubernetes rejects.
+    """Compare Kubernetes quantities without rounding either value to bytes."""
+    # Decimal accepts whitespace and digit separators that Kubernetes rejects.
     if not re.fullmatch(
         r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?",
         requested,
@@ -671,9 +672,12 @@ def _same_capacity(original: str, requested: str) -> bool:
         return False
     try:
         with localcontext() as ctx:
+            # The largest binary suffix (Ei) can add 19 significant digits.
+            ctx.prec = max(len(original), len(requested)) + 19
             ctx.traps[Inexact] = True
-            return parse_quantity(original) == parse_quantity(requested)
-    except (ValueError, DecimalException):
+            size = parse_quantity(original)
+            return size.is_finite() and size > 0 and size == parse_quantity(requested)
+    except (DecimalException, ValueError):
         return False
 
 
@@ -690,8 +694,8 @@ async def _validate_volume_edit(
         )
     if requested == original:
         return
-    # The Worker keeps the same immutable volume across restarts. Accept an
-    # equivalent quantity (e.g. 2048Mi for 2Gi) without rewriting that volume.
+    # The Operator keeps spec.volume immutable even while stopped. Accept
+    # equivalent units but always replay the Worker's original quantity.
     if (
         volume_id is None
         and original
@@ -703,8 +707,10 @@ async def _validate_volume_edit(
         if not _same_capacity(
             original.ephemeral.capacity, requested.ephemeral.capacity
         ):
-            raise InvalidException(message="Cannot resize an existing ephemeral volume")
-        spec.volume = original
+            raise InvalidException(
+                message="Cannot change an existing ephemeral volume capacity"
+            )
+        requested.ephemeral.capacity = original.ephemeral.capacity
         return
     # An old template can be retained as a direct reference. A different
     # volume reusing its name must never replace the original database row.
