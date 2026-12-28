@@ -39,3 +39,30 @@ Click `Delete` on a storage item and confirm. The storage is then removed from t
 !!! warning
 
     If the storage is still attached to a GPU Service Instance, its cluster-side `PersistentVolumeClaim` is not removed right away. Because deletion follows a deferred policy, the `PersistentVolumeClaim` is retained until the associated instance is deleted, and only then is it cleaned up.
+
+## Managed personal workspaces
+
+Operators can opt a GPU Service cluster into automatic NFS provisioning.
+Set `GPUSTACK_PERSONAL_WORK_CLUSTER_ID`, `GPUSTACK_PERSONAL_WORK_TYPE_ID` (the
+cluster owner's NFS type) and `GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR` (absolute,
+administrator-writable only) on all servers before startup.
+`GPUSTACK_PERSONAL_WORK_LIMIT_BYTES` defaults to 300000000000 decimal bytes.
+A partially specified policy fails configuration validation.
+
+Signup reserves a binding for an eligible account. The leader also checks
+active users with a personal cluster grant every 30 seconds. It commits one
+volume ID before provisioning the worker claim. A pending allocation retries
+the same name after timeouts. Claims use namespace `gpustack-user-<user_id>`
+and path `<NFS prefix>/user-<user_id>/<volume_name>`.
+An allocation request alone cannot prove a quota.
+
+Before enrolling existing users, run the read-only inventory command
+`python -m gpustack.gpu_instances.personal_volumes --cluster-id ID`.
+Confirm the primary volume, its data and the worker claim with the user.
+Put a JSON object in `choice-<cluster_id>-<owner_principal_id>.json` under the
+evidence directory with integer `cluster_id`, `owner_principal_id`,
+`volume_id`, `volume_type_id`, and strings `volume_name`, `pvc_uid`.
+The controller checks the stored references, namespace, type, NFS path and
+claim UID before adoption. It leaves unselected volumes and instances in
+place. Remove the file after verifying the binding. Missing claims for
+existing volumes require operator investigation.

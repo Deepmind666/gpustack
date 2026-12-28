@@ -253,6 +253,13 @@ async def _accessible_clusters(
     return cluster_ids, owner_ids
 
 
+async def personal_cluster_ids(session: AsyncSession, user_id: int) -> Set[int]:
+    """Re-evaluate personal grants outside an HTTP request."""
+    groups = await _user_group_principal_ids(session, user_id)
+    cluster_ids, _ = await _accessible_clusters(session, user_id, None, groups)
+    return cluster_ids
+
+
 def _resolve_requested_principal_id(
     request: Request,
     user: Principal,

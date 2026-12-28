@@ -15,6 +15,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ConflictException,
 )
+from gpustack.gpu_instances.workspaces import reserve_on_signup
 from gpustack.schemas.organizations import OrganizationPublic
 from gpustack.schemas.principals import (
     OrgRole,
@@ -236,6 +237,7 @@ async def create_user(session: SessionDep, user_in: UserCreate):
         # users do NOT auto-join — admin can add them later if shared
         # workspace access is needed.
         user = await User.create(session, to_create, auto_commit=False)
+        await reserve_on_signup(session, user)
         if user_in.password:
             await set_password(
                 session,

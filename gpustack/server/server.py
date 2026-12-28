@@ -84,6 +84,10 @@ from gpustack.server.controllers import (
     ModelRouteTargetController,
     ModelProviderController,
 )
+from gpustack.gpu_instances.workspaces import (
+    WorkspaceController,
+    configured as workspace_policy,
+)
 from gpustack.gpu_instances.controllers import (
     GPUInstanceController,
     GPUInstancePersistentVolumeController,
@@ -580,6 +584,8 @@ class Server:
             CacheServiceController(self._config),
             VideoCategoryReconciler(),
         ]
+        if workspace_policy():
+            controllers.append(WorkspaceController(self._config))
         tasks = [
             self._create_supervised_task(type(controller).__name__, controller.start)
             for controller in controllers
