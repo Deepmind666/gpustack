@@ -31,10 +31,13 @@ Route → target phase:
 """
 
 from contextlib import asynccontextmanager
+from decimal import DecimalException, Inexact, localcontext
+import re
 from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header
+from kubernetes.utils.quantity import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -659,6 +662,21 @@ def _build_create_source(
     return source
 
 
+def _same_capacity(original: str, requested: str) -> bool:
+    # Decimal also accepts whitespace and digit separators that Kubernetes rejects.
+    if not re.fullmatch(
+        r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?",
+        requested,
+    ):
+        return False
+    try:
+        with localcontext() as ctx:
+            ctx.traps[Inexact] = True
+            return parse_quantity(original) == parse_quantity(requested)
+    except (ValueError, DecimalException):
+        return False
+
+
 async def _validate_volume_edit(
     session: AsyncSession, instance: GPUInstance, spec: GPUInstanceSpec
 ):
@@ -672,8 +690,8 @@ async def _validate_volume_edit(
         )
     if requested == original:
         return
-    # A capacity edit keeps the same ephemeral storage kind. Exclude mixed
-    # selections without running the create path, which can provision a PV.
+    # The Worker keeps the same immutable volume across restarts. Accept an
+    # equivalent quantity (e.g. 2048Mi for 2Gi) without rewriting that volume.
     if (
         volume_id is None
         and original
@@ -682,6 +700,11 @@ async def _validate_volume_edit(
         and requested.ephemeral
         and requested == GPUInstanceVolume(ephemeral=requested.ephemeral)
     ):
+        if not _same_capacity(
+            original.ephemeral.capacity, requested.ephemeral.capacity
+        ):
+            raise InvalidException(message="Cannot resize an existing ephemeral volume")
+        spec.volume = original
         return
     # An old template can be retained as a direct reference. A different
     # volume reusing its name must never replace the original database row.

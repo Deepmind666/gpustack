@@ -968,6 +968,30 @@ async def test_inflight_legacy_claim_only_observed(platform, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_ephemeral_capacity_edit_preserves_restart(platform, monkeypatch):
+    client, _, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    original = deepcopy(worker())
+    spec = deepcopy(old["spec"])
+    spec["volume"]["ephemeral"]["capacity"] = "3Gi"
+    await call(client, "PUT", url, 422, json={"spec": spec})
+    assert (await call(client, "GET", url))["spec"] == old["spec"]
+    assert worker() == original
+
+    # Equal quantities and unrelated edits must still reach the stopped Worker.
+    spec["volume"]["ephemeral"]["capacity"] = "2048Mi"
+    spec.update(image="registry.example/test:2", volumeMount="/mydir")
+    await call(client, "PUT", url, json={"spec": spec})
+    await call(client, "PUT", url + "/start", 202)
+    await reconcile(3)
+    assert (await call(client, "GET", url))["status"]["phase"] == "Ready"
+    assert worker()["status"]["phase"] == "Ready"
+    assert worker()["metadata"]["uid"] == original["metadata"]["uid"]
+    assert worker()["spec"]["volume"] == original["spec"]["volume"]
+    assert worker()["spec"]["image"] == spec["image"]
+    assert worker()["spec"]["volumeMount"] == spec["volumeMount"]
+
+
+@pytest.mark.asyncio
 async def test_unmanaged_mount_edit_cannot_strand_instance(platform, monkeypatch):
     a, _, old, url, reconcile, worker = await unmanaged(
         platform, monkeypatch, persistent=True
