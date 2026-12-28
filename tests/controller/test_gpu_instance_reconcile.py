@@ -48,6 +48,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -75,7 +76,7 @@ class FakeOps:
         self.read_instance = AsyncMock(
             return_value=read_return, side_effect=read_side_effect
         )
-        self.create_instance = AsyncMock()
+        self.create_instance = AsyncMock(side_effect=lambda body: body)
         self.delete_instance = AsyncMock()
         self.delete_ssh_public_key = AsyncMock()
         self.upsert_ssh_public_key = AsyncMock()
@@ -90,7 +91,18 @@ class FakeOps:
 
 
 def _read(phase, **status):
-    return {"metadata": {"namespace": NAMESPACE}, "status": {"phase": phase, **status}}
+    return {
+        "metadata": {
+            "namespace": NAMESPACE,
+            "name": "gi-1",
+            "labels": {"gpustack.ai/instance-id": "1"},
+        },
+        "spec": {
+            "image": "busybox",
+            "stop": phase in (GPUInstancePhase.STOPPED, GPUInstancePhase.STOPPING),
+        },
+        "status": {"phase": phase, **status},
+    }
 
 
 @pytest_asyncio.fixture
@@ -100,6 +112,7 @@ async def engine():
         await conn.run_sync(GPUInstance.__table__.create)
         await conn.run_sync(GPUInstanceSSHPublicKey.__table__.create)
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
         await conn.run_sync(Worker.__table__.create)
         await conn.run_sync(Principal.__table__.create)
         await conn.run_sync(Cluster.__table__.create)
@@ -341,7 +354,9 @@ async def test_creating_rejects_deleting_pv(engine, controller):
 @pytest.mark.asyncio
 async def test_creating_present_merges_worker_phase(engine, controller):
     await _seed(engine, phase=None)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    read = _read(GPUInstancePhase.NOT_READY)
+    read["metadata"]["labels"]["gpustack.ai/run-id"] = (await _get(engine)).run_id
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
@@ -381,11 +396,13 @@ async def test_starting_holds_while_worker_still_stopped(engine, controller):
 @pytest.mark.asyncio
 async def test_starting_writes_worker_phase_once_up(engine, controller):
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    read = _read(GPUInstancePhase.NOT_READY)
+    read["metadata"]["labels"]["gpustack.ai/run-id"] = (await _get(engine)).run_id
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
-    ops.start_instance.assert_awaited_once()
+    ops.start_instance.assert_not_awaited()
     assert (await _get(engine)).status.phase == GPUInstancePhase.NOT_READY
 
 
@@ -394,7 +411,7 @@ async def test_start_failure_message_is_stable_across_errors(engine, controller)
     # Same backoff guard as stop/delete: the un-stop retry message stays stable
     # so repeat failures dedup instead of self-publishing past the backoff.
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.READY)))
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
 
     ops.start_instance = AsyncMock(side_effect=RuntimeError("boom-1"))
     with pytest.raises(RuntimeError):
@@ -417,7 +434,7 @@ async def test_starting_reapplies_spec_on_resume(engine, controller):
     # the edit takes effect instead of silently no-op-ing.
     spec = GPUInstanceSpec(type_="gpu", image="busybox:edited")
     await _seed(engine, phase=GPUInstancePhase.STARTING, spec=spec)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
 
     await controller._reconcile_instance(1, {})
 
@@ -439,6 +456,18 @@ async def test_stopping_issues_stop_until_worker_stops(engine, controller):
     ops.stop_instance.assert_awaited_once()
     assert _requeued(controller) == 1
     assert (await _get(engine)).status.phase == GPUInstancePhase.STOPPING  # held
+
+
+@pytest.mark.asyncio
+async def test_stopping_reports_blocked_disk_save(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.STOPPING)
+    read = _read(GPUInstancePhase.STOPPING, phaseMessage="disk save blocked")
+    ops = _with_ops(controller, FakeOps(read_return=read))
+    await controller._reconcile_instance(1, {})
+    ops.stop_instance.assert_not_awaited()
+    status = (await _get(engine)).status
+    assert status.phase == GPUInstancePhase.STOPPING
+    assert status.phase_message == "disk save blocked"
 
 
 @pytest.mark.asyncio
@@ -509,7 +538,7 @@ async def test_deleting_tears_down_and_requeues_while_cr_present(engine, control
 
     await controller._reconcile_instance(1, {})
 
-    ops.delete_instance.assert_awaited_once_with("gi-1")
+    ops.delete_instance.assert_awaited_once_with("gi-1", uid=None)
     ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
     assert _requeued(controller) == 1
     assert (await _get(engine)) is not None  # row not yet deleted
@@ -1347,12 +1376,7 @@ async def test_a_readable_cr_clears_the_hold_clock(engine, controller):
     )
     _with_ops(
         controller,
-        FakeOps(
-            read_return={
-                "metadata": {"namespace": NAMESPACE},
-                "status": {"phase": GPUInstancePhase.READY},
-            }
-        ),
+        FakeOps(read_return=_read(GPUInstancePhase.READY)),
     )
 
     await controller._reconcile_instance(1, {})

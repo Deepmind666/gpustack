@@ -247,7 +247,9 @@ async def test_deactivate_instance_type_passthrough_none(monkeypatch, ops):
 async def test_start_instance_patches_stop_false(monkeypatch, ops):
     captured = {}
 
-    async def fake_patch(spec, name, body_spec):
+    async def fake_patch(spec, name, body_spec, *, resource_version, run_id):
+        captured["version"] = resource_version
+        captured["run_id"] = run_id
         captured["spec"] = spec
         captured["name"] = name
         captured["body_spec"] = body_spec
@@ -255,7 +257,9 @@ async def test_start_instance_patches_stop_false(monkeypatch, ops):
 
     monkeypatch.setattr(ops, "_patch_spec", fake_patch)
 
-    await ops.start_instance("inst-1")
+    await ops.start_instance("inst-1", resource_version="42")
+    assert captured["version"] == "42"
+    assert captured["run_id"] is None
 
     assert captured["spec"] is _INSTANCE
     assert captured["name"] == "inst-1"
@@ -264,18 +268,30 @@ async def test_start_instance_patches_stop_false(monkeypatch, ops):
 
 @pytest.mark.asyncio
 async def test_start_instance_merges_spec_with_stop_false(monkeypatch, ops):
-    captured = {}
+    crd = MagicMock()
+    crd.patch_namespaced_custom_object = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(ops, "_crd", lambda: crd)
 
-    async def fake_patch(spec, name, body_spec):
-        captured["body_spec"] = body_spec
-        return {"ok": True}
+    await ops.start_instance(
+        "inst-1", spec={"foo": "bar"}, resource_version="42", run_id="launch"
+    )
 
-    monkeypatch.setattr(ops, "_patch_spec", fake_patch)
-
-    await ops.start_instance("inst-1", spec={"foo": "bar"})
-
-    # Spec is re-applied on resume, with stop explicitly false (not removed).
-    assert captured["body_spec"] == {"foo": "bar", "stop": False}
+    # Update the launch marker and stop flag in a single conditional merge.
+    crd.patch_namespaced_custom_object.assert_awaited_once_with(
+        group=_GROUP,
+        version=_VERSION,
+        plural=_INSTANCE.plural,
+        namespace=_ORG_NAMESPACE,
+        name="inst-1",
+        body={
+            "metadata": {
+                "resourceVersion": "42",
+                "labels": {"gpustack.ai/run-id": "launch"},
+            },
+            "spec": {"foo": "bar", "stop": False},
+        },
+        _content_type="application/merge-patch+json",
+    )
 
 
 def _install_fake_watch(monkeypatch, captured, events=()):

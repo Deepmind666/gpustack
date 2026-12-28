@@ -967,6 +967,9 @@ async def _maybe_refresh_session_cookies(
             new_token = jwt_manager.create_jwt_token(
                 username=payload['sub'],
                 sid=revocation_key,
+                # A renewal cannot move the original login past an account
+                # deactivation. Treat sessions without a start time as legacy.
+                session_started_us=payload.get("session_started_us") or 0,
             )
             refreshed = [
                 (

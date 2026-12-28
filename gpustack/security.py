@@ -1,6 +1,7 @@
 import re
 import secrets
 import string
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Union, Tuple
@@ -394,11 +395,15 @@ class JWTManager:
         username: str,
         expires_delta: Optional[timedelta] = None,
         sid: Optional[str] = None,
+        session_started_us: Optional[int] = None,
     ):
         delta = expires_delta if expires_delta is not None else self.expires_delta
+        if session_started_us is None:
+            session_started_us = time.time_ns() // 1000
         to_encode = {
             "sub": username,
             "sid": sid or uuid.uuid4().hex,
+            "session_started_us": session_started_us,
             "exp": datetime.now(timezone.utc) + delta,
         }
         encoded_jwt = jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
