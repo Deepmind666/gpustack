@@ -24,13 +24,13 @@ from gpustack.schemas.principals import (
     RequestPriorityPolicyEnum,
     get_platform_principal_id,
 )
+from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.schemas.request_priority_classes import (
     lock_request_priority_class,
     RequestPriorityClass,
     default_request_priority_class,
 )
 from gpustack.server.db import async_session
-from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.schemas.users import (
     AuthProviderEnum,

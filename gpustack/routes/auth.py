@@ -25,6 +25,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
+from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager, session_revocation_key
@@ -37,7 +38,6 @@ from gpustack.api.auth import (
     authorize_login,
     is_policy_rejection,
 )
-from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
 from gpustack.server.services import (
