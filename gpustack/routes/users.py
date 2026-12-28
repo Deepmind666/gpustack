@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import aliased
@@ -30,7 +30,12 @@ from gpustack.schemas.request_priority_classes import (
     default_request_priority_class,
 )
 from gpustack.server.db import async_session
-from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
+from gpustack.server.deps import (
+    EXPECTED_ACTOR_HEADER,
+    CurrentUserDep,
+    SessionDep,
+    TenantContextDep,
+)
 from gpustack.schemas.users import (
     AuthProviderEnum,
     User,
@@ -444,7 +449,8 @@ me_router = APIRouter()
 
 
 @me_router.get("/me", response_model=UserPublic)
-async def get_user_me(session: SessionDep, user: CurrentUserDep):
+async def get_user_me(session: SessionDep, user: CurrentUserDep, response: Response):
+    response.headers[EXPECTED_ACTOR_HEADER] = "supported"
     return await _to_user_public(session, user)
 
 

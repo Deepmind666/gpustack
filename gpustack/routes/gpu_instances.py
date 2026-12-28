@@ -85,7 +85,7 @@ from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
-from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 router = APIRouter()
@@ -165,7 +165,9 @@ async def get_gpu_instance(
     )
 
 
-@router.post("", response_model=GPUInstancePublic)
+@router.post(
+    "", response_model=GPUInstancePublic, dependencies=[Depends(require_expected_actor)]
+)
 async def create_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
