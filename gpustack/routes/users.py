@@ -15,6 +15,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ConflictException,
 )
+from gpustack.gpu_instances.work_volume_retention import needs_inventory_review
 from gpustack.schemas.organizations import OrganizationPublic
 from gpustack.schemas.principals import (
     OrgRole,
@@ -420,6 +421,12 @@ async def delete_user(session: SessionDep, id: int):
 
     if await is_only_admin_user(session, user):
         raise ConflictException(message="Cannot delete the only admin user")
+
+    if user.kind == PrincipalType.USER and await needs_inventory_review(session, id):
+        raise ConflictException(
+            message='Review personal storage before account removal; deactivate instead',
+            details={'code': 'work_volume_review'},
+        )
 
     # After identity consolidation the user IS its own principal, so
     # deleting the user row also tears down every resource owned by

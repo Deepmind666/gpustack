@@ -164,10 +164,24 @@ async def register(
         or cluster_id not in ctx.accessible_cluster_ids
     ):
         raise ValueError("Personal scope and cluster access required")
+    if (
+        await session.scalar(_users().where(Principal.id == owner).with_for_update())
+        is None
+    ):
+        raise ValueError("Active personal account required")
     report = await preview(session, owner, cluster_id)
     allowed = {v["id"] for v in report["volumes"]} or {None}
     if report["status"] == "conflict" or volume_id not in allowed:
         raise ValueError("Invalid personal volume choice")
+    if volume_id is not None:
+        # A delete may have started since the non-locking preview.
+        pv = await session.get(
+            Volume, volume_id, with_for_update=True, populate_existing=True
+        )
+        if not pv or pv.owner_principal_id != owner:
+            raise ValueError("Invalid personal volume choice")
+        if pv.deleted_at or pv.is_deleting():
+            raise ValueError("Volume no longer available")
     session.add(
         Binding(
             owner_principal_id=owner,

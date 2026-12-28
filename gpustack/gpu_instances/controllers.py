@@ -15,6 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.config.config import (
     Config,
 )
+from gpustack.gpu_instances import work_volume_retention as retention
 from gpustack.gpu_instances import gateway_client
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
@@ -1424,6 +1425,9 @@ class GPUInstanceController:
             return
         if not volume.persistent_template.release_with_instance:
             return
+        # A queued delete may predate registration or bypass the HTTP route.
+        if await retention.unsafe_release(session, fresh):
+            return
         await self._release_persistent_volume(
             session,
             owner_principal_id=fresh.owner_principal_id,
@@ -1498,11 +1502,12 @@ class GPUInstanceController:
         downstream CRs across clusters and hard-deletes the row, waiting on any
         other active instance still sharing the volume. No-op if the PV row is
         already gone or already Deleting."""
-        pv = await GPUInstancePersistentVolume.first_by_fields(
+        pv = await GPUInstancePersistentVolume.one_by_fields(
             session,
+            for_update=True,
             fields={"owner_principal_id": owner_principal_id, "name": name},
         )
-        if pv is None or pv.is_deleting():
+        if pv is None or pv.is_deleting() or await retention.is_bound(session, pv.id):
             return
         base = pv.status or GPUInstancePersistentVolumeStatus()
         updated = base.model_copy(
@@ -1746,6 +1751,14 @@ class _PersistentVolumeFinalizeController:
             row = await self.MODEL.one_by_id(session, row_id)
             if row is None or not row.is_deleting():
                 # Already hard-deleted, or no longer marked for deletion.
+                return
+
+            # Stop before any downstream cleanup, even for a missing owner.
+            if isinstance(row, GPUInstancePersistentVolume) and (
+                await retention.is_bound(session, row.id)
+                or await retention.is_personal_candidate(session, row)
+            ):
+                logger.warning("Work volume %s requires deletion review", row.id)
                 return
 
             principal = await Principal.one_by_id(session, row.owner_principal_id)

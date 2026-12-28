@@ -40,6 +40,7 @@ from starlette.responses import StreamingResponse
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ConflictException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -52,6 +53,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
+from gpustack.gpu_instances import work_volume_retention as retention
 from gpustack.gpu_instances import validate_k8s_object_name
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
@@ -245,6 +247,8 @@ async def update_gpu_instance(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
@@ -430,6 +434,7 @@ async def _resolve_volume(
                     f"'{volume.persistent.name}' not found or is being deleted"
                 ),
             )
+        await retention.ensure_active_owner(session, pv.id)
         return pv.id
 
     if (template := volume.persistent_template) is not None:
@@ -651,10 +656,19 @@ async def _build_update_source(
                         "configuration"
                     ),
                 )
+            await retention.ensure_active_owner(
+                session, existing_obj.persistent_volume_id
+            )
             # SSH-only edit: the volume is unchanged, so the FK stays put.
             source["spec"] = new_spec
             return source
 
+        # Clearing the legacy release flag never provisions a replacement.
+        if retention.only_disables_release(
+            existing_obj.spec, new_spec
+        ) and await retention.unsafe_release(session, existing_obj):
+            source["spec"] = new_spec
+            return source
         if new_spec.volume == existing_obj.spec.volume:
             persistent_volume_id = existing_obj.persistent_volume_id
         else:
@@ -739,9 +753,26 @@ async def _transition_to_phase(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
+
+    if action == "start":
+        await retention.ensure_active_owner(session, ret.persistent_volume_id)
+    elif (
+        action == "delete"
+        and not ret.is_deleting()
+        and await retention.unsafe_release(session, ret)
+    ):
+        raise ConflictException(
+            message=(
+                "Stop the instance and disable persistentTemplate.releaseWithInstance "
+                "before deletion, or request storage review if it cannot be stopped"
+            ),
+            details={"code": "legacy_release_policy"},
+        )
 
     current_phase = ret.status.phase if ret.status else None
     if action == "stop":

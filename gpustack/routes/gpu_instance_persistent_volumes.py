@@ -22,6 +22,7 @@ from gpustack.api.tenant import (
 )
 from sqlmodel import select
 from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.gpu_instances.work_volume_retention import is_bound, is_personal_candidate
 
 from gpustack.schemas import (
     GPUInstance,
@@ -214,10 +215,22 @@ async def delete_gpu_instance_persistent_volume(
         await GPUInstancePersistentVolume.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
 
+    if await is_bound(session, ret.id):
+        raise ConflictException(
+            message="Personal work volume is reserved",
+            details={"code": "work_volume_bound"},
+        )
+    if await is_personal_candidate(session, ret):
+        raise ConflictException(
+            message="Review personal storage before removing a candidate volume",
+            details={"code": "work_volume_review"},
+        )
     await _ensure_delete_not_blocked(session, ret)
 
     source = _build_delete_phase_source(ret)

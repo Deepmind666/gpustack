@@ -15,6 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import gpu_instance_persistent_volumes as pv_routes
 from gpustack.routes import gpu_instance_persistent_volume_types as pvt_routes
+from gpustack.schemas.gpu_instance_persistent_volumes import PersonalVolumeBinding
 from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
@@ -42,6 +43,7 @@ async def session():
     async with engine.begin() as conn:
         await conn.run_sync(GPUInstancePersistentVolumeType.__table__.create)
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
         # The PV delete route checks GPUInstance holders before stamping the
         # delete phase, so the table must exist even for holder-less cases.
         await conn.run_sync(GPUInstance.__table__.create)
