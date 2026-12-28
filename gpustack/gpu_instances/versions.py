@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from sqlalchemy import update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.schemas.common import pydantic_camel_case_generator
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstanceVersion as Version
 
 ID = Annotated[str, Field(pattern=r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")]
@@ -198,3 +199,37 @@ async def confirm_save(
     if changed.rowcount != 1:
         raise ValueError("Superseded save")
     return result.status
+
+
+class VersionSummary(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=pydantic_camel_case_generator, populate_by_name=True
+    )
+    save_state: Literal["none", "pending", "ready", "failed"] = "none"
+    version: Optional[int] = None
+    confirmed_at: Optional[datetime] = None
+    error_code: Optional[ErrorCode] = None
+
+
+async def summary(session: AsyncSession, instance: GPUInstance) -> VersionSummary:
+    row = await session.get(Version, instance.id, populate_existing=True)
+    if (
+        not row
+        or row.owner_principal_id != instance.owner_principal_id
+        or row.environment_id != instance.environment_id
+    ):
+        return VersionSummary()
+    try:
+        head = _head(row)
+        result = VersionSummary(
+            save_state=row.save_state,
+            version=head.version if head else None,
+            confirmed_at=row.confirmed_at,
+            error_code=row.error_code,
+        )
+    except ValueError:
+        return VersionSummary()
+    if row.run_id != instance.run_id:
+        # Only a validated ledger may expose a previous run's confirmed version.
+        return result.model_copy(update={"save_state": "none", "error_code": None})
+    return result
