@@ -96,7 +96,7 @@ def test_convert_to_kuberes_minimal_instance():
 
     assert body["metadata"] == {
         "name": "gi-x",
-        "labels": {KUBERES_INSTANCE_ID_LABEL: "42"},
+        "labels": {KUBERES_INSTANCE_ID_LABEL: "42", "gpustack.ai/run-id": inst.run_id},
     }
     # Hoisted fields are absent when the row has none.
     assert "displayName" not in body["spec"]

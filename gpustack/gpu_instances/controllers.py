@@ -888,9 +888,18 @@ class GPUInstanceController:
         self, session: AsyncSession, fresh: GPUInstance, read: Optional[dict]
     ) -> bool:
         """Once a worker has this run ID, never replay its start over a stop."""
-        if read is None or not worker_identity.matches(fresh, read):
+        if read is None:
             return False
         phase = fresh.merge_from_kuberes(read).phase
+        # During an upgrade an unmarked legacy launch may already be running.
+        # Permit observation only, never adoption on create or a second start.
+        legacy_running = (
+            fresh.is_starting()
+            and phase == self.PHASE_READY
+            and not read.get("spec", {}).get("stop")
+        )
+        if not worker_identity.matches(fresh, read, observing=legacy_running):
+            return False
         if phase is None or (
             phase == self.PHASE_STOPPED and not read.get("spec", {}).get("stop")
         ):
@@ -909,7 +918,7 @@ class GPUInstanceController:
     ):
         """Resume a stopped source, or rebuild if the CR is gone.
 
-        A retained worker with the requested run ID has already accepted this
+        A worker with the requested run ID has already accepted this
         launch. Observe it even if the operator has since asked it to stop.
         Only a previous stopped launch needs its edited spec and new run ID.
         """
@@ -938,19 +947,16 @@ class GPUInstanceController:
                 return
             self._requeue_after(fresh, self._transitioning_interval)
             return
-        if worker_identity.retained(fresh):
-            if await self._observe_dispatched_launch(session, fresh, read):
-                return
-            if not worker_identity.matches_start_source(fresh, read):
-                await self._identity_hold(session, fresh)
-                return
-        elif not worker_identity.matches(fresh, read, stopped_source=True):
+        if await self._observe_dispatched_launch(session, fresh, read):
+            return
+        if not worker_identity.matches_start_source(fresh, read):
             await self._identity_hold(session, fresh)
             return
         try:
             await ops.start_instance(
                 fresh.name,
                 spec=fresh.convert_to_kuberes()["spec"],
+                run_id=None if worker_identity.retained(fresh) else fresh.run_id,
                 resource_version=read.get("metadata", {}).get("resourceVersion"),
             )
         except Exception:
@@ -989,24 +995,25 @@ class GPUInstanceController:
         if not fresh.is_stopping() or fresh.run_id != run:
             return
         source = fresh.status.start_source_run_id
-        if source and worker_identity.matches_start_source(fresh, read):
-            # A withdrawal can settle while the previous worker is still stopped.
-            stopped = fresh.merge_from_kuberes(read)
-            stopped.start_source_run_id = source
-            await self._write_status(session, fresh, stopped)
-            return
-        if not worker_identity.matches(fresh, read, stopped_source=source is None):
+        if not (
+            worker_identity.matches(fresh, read, stopped_source=source is None)
+            or (source and worker_identity.matches_start_source(fresh, read))
+        ):
             await self._identity_hold(session, fresh)
             return
-        worker_phase = fresh.merge_from_kuberes(read).phase
-        if worker_phase == self.PHASE_STOPPED and (
-            not worker_identity.retained(fresh) or read["spec"].get("stop")
+        observed = fresh.merge_from_kuberes(read)
+        # A newly accepted start can still expose the previous Stopped status.
+        if (
+            observed.phase in (self.PHASE_STOPPED, self.PHASE_STOPPING)
+            and read.get("spec", {}).get("stop") is True
         ):
-            # Worker confirmed Stopped — write the merged status through.
-            await self._db_update_instance_status(session, fresh, read)
-            return
-        if worker_phase == self.PHASE_STOPPING:
-            await self._db_update_instance_status(session, fresh, read)
+            if observed.phase == self.PHASE_STOPPED:
+                stopped_run = worker_identity.stopped_run(fresh, read)
+                if stopped_run and stopped_run != fresh.run_id:
+                    observed.start_source_run_id = stopped_run
+            await self._write_status(
+                session, fresh, observed, requeue_if_transitioning=True
+            )
             return
         # Worker has not begun stopping yet — (re)issue the stop patch.
         try:

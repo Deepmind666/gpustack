@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Header
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -54,11 +54,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
-from gpustack.gpu_instances import (
-    system_disk,
-    validate_k8s_object_name,
-    worker_identity,
-)
+from gpustack.gpu_instances import system_disk, validate_k8s_object_name
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspace_retention import (
     legacy_release,
@@ -297,13 +293,23 @@ async def delete_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    if_match: Optional[List[str]] = Header(
+        None,
+        alias="If-Match",
+        description="Required. Send exactly one double-quoted runId from the confirmation.",
+    ),
 ):
-    """Mark the instance for deletion (allowed from any phase)."""
+    """Delete only the launch the caller confirmed.
+
+    Invalid or missing If-Match returns 409 after authorization. Refresh and
+    obtain a new confirmation before retrying.
+    """
     return await _transition_to_phase(
         session,
         ctx,
         id,
         action="delete",
+        expected_match=if_match,
         target_phase=GPUInstancePhase.DELETING,
         fail_message="Failed to delete GPU instance",
     )
@@ -675,6 +681,7 @@ async def _build_update_source(
       takes effect on the next ``/start`` when the controller re-applies the
       spec to the worker CR.
 
+    Existing persistent volumes keep their mount path, even when stopped.
     When ``spec.volume`` changes (only possible while Stopped) it is re-resolved
     to a ``persistent_volume_id`` FK (same rules as create); an unchanged volume
     keeps the existing FK. A volume swap only re-points the FK; it never deletes
@@ -707,6 +714,14 @@ async def _build_update_source(
             source["spec"] = new_spec
             return source
 
+        # This path also identifies the existing Worker during resume and deletion.
+        if (
+            existing_obj.persistent_volume_id
+            and new_spec.volume_mount != existing_obj.spec.volume_mount
+        ):
+            raise InvalidException(
+                message="Cannot change an existing persistent volume mount path"
+            )
         if await retaining_edit(session, ctx, existing_obj, new_spec):
             source["spec"] = new_spec
             return source
@@ -792,6 +807,7 @@ async def _transition_to_phase(
     target_phase: str,
     fail_message: str,
     expected_run: Optional[str] = None,
+    expected_match: Optional[List[str]] = None,
 ) -> GPUInstancePublic:
     """Load + ownership-check the row, gate the transition by ``action``,
     stamp the target phase, and persist. Returns the updated payload with its
@@ -830,18 +846,22 @@ async def _transition_to_phase(
 
         managed_id = await enforce(session, ctx, ret)
 
-    elif action == "delete" and await legacy_release(session, ret):
-        raise ConflictException(
-            message="Retain the legacy volume before deletion (releaseWithInstance)"
-        )
+    elif action == "delete":
+        if expected_match != [f'"{ret.run_id}"']:
+            raise ConflictException(
+                message="If-Match must contain the current quoted runId. Refresh before deleting."
+            )
+        if await legacy_release(session, ret):
+            raise ConflictException(
+                message="Retain the legacy volume before deletion (releaseWithInstance)"
+            )
 
     source = _build_update_phase_source(ret, target_phase)
     if action == "start":
         source["run_id"] = uuid4().hex
-        if worker_identity.retained(ret):
-            source["status"].start_source_run_id = (
-                ret.status.start_source_run_id or ret.run_id
-            )
+        source["status"].start_source_run_id = (
+            ret.status.start_source_run_id or ret.run_id
+        )
         if managed_id and ret.spec.volume.persistent_template:
             name = ret.spec.volume.persistent_template.name
             source["spec"] = ret.spec.model_copy(

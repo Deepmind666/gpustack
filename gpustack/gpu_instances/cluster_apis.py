@@ -15,6 +15,7 @@ from .cluster_apis_util import (
 )
 
 from gpustack.k8s.pod_security import NAMESPACE_LABELS
+from gpustack.schemas.gpu_instances import KUBERES_RUN_ID_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +465,7 @@ class ClusterOps:
         body_spec: dict,
         *,
         resource_version: Optional[str] = None,
+        run_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Merge-patch the spec of a CRD object. Return None when absent.
 
@@ -475,6 +477,8 @@ class ClusterOps:
         body = {"spec": body_spec}
         if resource_version:
             body["metadata"] = {"resourceVersion": resource_version}
+        if run_id:
+            body.setdefault("metadata", {})["labels"] = {KUBERES_RUN_ID_LABEL: run_id}
         try:
             if namespace is not None:
                 patched = await crd.patch_namespaced_custom_object(
@@ -871,6 +875,7 @@ class ClusterOps:
         spec: Optional[dict] = None,
         *,
         resource_version: Optional[str] = None,
+        run_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Resume the instance by patching ``spec.stop=false``.
 
@@ -886,7 +891,7 @@ class ClusterOps:
         """
         body = {**spec, "stop": False} if spec is not None else {"stop": False}
         return await self._patch_spec(
-            _INSTANCE, name, body, resource_version=resource_version
+            _INSTANCE, name, body, resource_version=resource_version, run_id=run_id
         )
 
     async def delete_instance(self, name: str, *, uid: Optional[str] = None) -> bool:
