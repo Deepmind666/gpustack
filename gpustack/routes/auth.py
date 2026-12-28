@@ -37,6 +37,7 @@ from gpustack.api.auth import (
     authorize_login,
     is_policy_rejection,
 )
+from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
 from gpustack.server.services import (
@@ -948,6 +949,7 @@ async def saml_callback(request: Request, session: SessionDep):
 
     await authorize_login(request, session, user)
     await _sync_saml_groups_if_enabled(session, user, attributes, config)
+    await initialize_work_volumes(session, user)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
@@ -1264,6 +1266,7 @@ async def oidc_callback(request: Request, session: SessionDep):
 
     await authorize_login(request, session, user)
     await _sync_oidc_groups_if_enabled(session, user, user_data, config)
+    await initialize_work_volumes(session, user)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
@@ -1534,6 +1537,7 @@ async def cas_callback(request: Request, session: SessionDep):
     )
 
     await authorize_login(request, session, user)
+    await initialize_work_volumes(session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(username=username)
     response = RedirectResponse(url="/")
@@ -1571,6 +1575,7 @@ async def login(
 ):
     user = await authenticate_user(session, username, password)
     await authorize_login(request, session, user)
+    await initialize_work_volumes(session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,

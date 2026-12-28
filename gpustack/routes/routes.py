@@ -67,6 +67,7 @@ from gpustack.routes import (
     prometheus,
     gpu_instance_persistent_volume_types,
     gpu_instance_persistent_volumes,
+    personal_work_volumes,
     gpu_instance_types,
     gpu_instance_type_flavors,
     gpu_instances,
@@ -343,6 +344,11 @@ model_routers = [
         "router": gpu_instance_persistent_volumes.router,
         "prefix": "/gpu-instance-persistent-volumes",
         "tags": ["GPU Instance Persistent Volumes"],
+    },
+    {
+        "router": personal_work_volumes.router,
+        "prefix": "/personal-work-volumes",
+        "tags": ["Personal Work Volumes"],
     },
     {
         "router": gpu_instance_ssh_public_keys.router,

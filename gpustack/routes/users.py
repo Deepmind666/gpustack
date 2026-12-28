@@ -30,6 +30,7 @@ from gpustack.schemas.request_priority_classes import (
     default_request_priority_class,
 )
 from gpustack.server.db import async_session
+from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.schemas.users import (
     AuthProviderEnum,
@@ -257,6 +258,7 @@ async def create_user(session: SessionDep, user_in: UserCreate):
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to create user: {e}")
 
+    await initialize_work_volumes(session, user)
     return await _to_user_public(session, user)
 
 
