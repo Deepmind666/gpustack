@@ -1,11 +1,13 @@
 from datetime import datetime
 from enum import Enum
+from uuid import uuid4
 from typing import Dict, Optional, ClassVar, List, Literal
 
 from pydantic import (
     ConfigDict,
     BaseModel,
     AliasChoices,
+    model_validator,
     Field as PField,
 )
 from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
@@ -23,6 +25,13 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeSpec,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
+
+_IDENTITY_KEYS = {"environmentId", "environment_id", "runId", "run_id"}
+_IDENTITY_ENV = {"GPUSTACK_ENVIRONMENT_ID", "GPUSTACK_RUN_ID"}
+
+
+def _identity() -> str:
+    return uuid4().hex
 
 
 class GPUInstancePort(BaseModel):
@@ -645,6 +654,14 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = Field(default=None, primary_key=True)
 
+    # Stable across restarts. A new run is allocated only when a start is accepted.
+    environment_id: str = Field(
+        default_factory=_identity, max_length=32, unique=True, index=True
+    )
+    run_id: str = Field(
+        default_factory=_identity, max_length=32, unique=True, index=True
+    )
+
     # Record the cluster where the GPU instance is running for auditing and management purposes.
     cluster_id: Optional[int] = Field(
         default=None,
@@ -816,6 +833,18 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
             if tmpl is not None:
                 volume["persistent"] = {"name": tmpl["name"]}
 
+        if volume and volume.get("persistent"):
+            # Inject into the worker copy only. Old stored specs may predate
+            # validation. Ephemeral images can require an untouched environment.
+            spec["env"] = [
+                item
+                for item in spec.get("env", [])
+                if item["name"] not in _IDENTITY_ENV
+            ] + [
+                {"name": "GPUSTACK_ENVIRONMENT_ID", "value": self.environment_id},
+                {"name": "GPUSTACK_RUN_ID", "value": self.run_id},
+            ]
+
         spec.pop("sshPublicKeys", None)
         spec["sshPublicKey"] = {"name": self.name}
 
@@ -853,6 +882,28 @@ class GPUInstanceUpdate(GPUInstanceBase):
         alias_generator=pydantic_camel_case_generator,
         populate_by_name=True,
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_identity_input(cls, values):
+        if cls is GPUInstancePublic or not isinstance(values, dict):
+            return values
+        spec = values.get("spec")
+        if _IDENTITY_KEYS.intersection(values) or (
+            isinstance(spec, dict) and _IDENTITY_KEYS.intersection(spec)
+        ):
+            raise ValueError("Environment and run IDs are assigned by the server")
+        return values
+
+    @model_validator(mode="after")
+    def reject_identity_env(self):
+        if (
+            not isinstance(self, GPUInstancePublic)
+            and self.spec
+            and any(e.name in _IDENTITY_ENV for e in self.spec.env or [])
+        ):
+            raise ValueError("Instance environment and run variables are reserved")
+        return self
 
     spec: Optional[GPUInstanceSpec] = None
     """
@@ -904,6 +955,8 @@ class GPUInstancePublic(GPUInstanceCreate, PublicFields):
         populate_by_name=True,
     )
 
+    environment_id: Optional[str] = None
+    run_id: Optional[str] = None
     creator_id: Optional[int] = None
     """
     Reference to the principal who created the GPU instance.

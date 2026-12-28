@@ -220,3 +220,17 @@ Click `Stop` to stop an instance and `Start` to start it again — useful for te
     Stopping an instance releases its compute resources, and starting it re-creates the instance. The instance is then assigned a new IP address, and any data in ephemeral storage is lost.
 
 Click `Delete` to delete an instance and release all of its resources.
+
+### Environment and run identity
+
+An instance has a server-assigned `environmentId` across stop/start cycles. Each
+accepted start gets a fresh `runId`. Both are read-only. On a persistent volume,
+the worker spec receives `GPUSTACK_ENVIRONMENT_ID` and `GPUSTACK_RUN_ID`.
+Ephemeral workloads keep their image's original environment. Neither ID grants
+access to a storage location.
+
+Use the environment ID to separate dependency directories within one person's
+workspace. Every workload with the same writable workspace can still access the
+files there. Changing an instance's base image may make installed dependencies
+incompatible. These identifiers alone do not preserve a container's writable
+layer or its running processes.

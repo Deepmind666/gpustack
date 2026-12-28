@@ -3,7 +3,7 @@
 The method folds the former ``cluster_apis_util.spec_instance`` transforms into
 the schema and now returns the *full* worker CR body (``metadata`` + ``spec``),
 with the ``gpustack.ai/instance-id`` label on ``metadata.labels``. These lock:
-the spec portion stays byte-for-byte the old ``spec_instance`` output, and the
+the spec portion preserves the original ``spec_instance`` output, and the
 metadata envelope (name + id label) is added.
 """
 
@@ -67,6 +67,10 @@ def test_convert_to_kuberes_full_body_shape():
     # spec portion is byte-for-byte the former spec_instance() output: start
     # from the same dump and apply the same transforms independently.
     expected_spec = spec.model_dump(by_alias=True, exclude_none=True)
+    expected_spec["env"] = [
+        {"name": "GPUSTACK_ENVIRONMENT_ID", "value": inst.environment_id},
+        {"name": "GPUSTACK_RUN_ID", "value": inst.run_id},
+    ]
     expected_spec["displayName"] = "My GI"
     expected_spec["description"] = "a desc"
     del expected_spec["volume"]["persistentTemplate"]
