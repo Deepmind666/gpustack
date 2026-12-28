@@ -20,6 +20,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.gpu_instances.workspaces import configured
 
 from gpustack.schemas import (
     GPUInstancePersistentVolumeType,
@@ -228,6 +229,11 @@ async def delete_gpu_instance_persistent_volume_type(
         ctx,
     )
 
+    policy = configured()
+    if policy and policy.type_id == id:
+        raise ConflictException(
+            message="Storage type is reserved for personal workspaces"
+        )
     source = _build_delete_phase_source(ret)
     async with handle_error(
         message="Failed to delete GPU instance persistent volume type",

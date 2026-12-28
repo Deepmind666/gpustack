@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import List, NamedTuple, Optional, Tuple, Union, Set
@@ -207,7 +208,14 @@ class UserService:
         auto_commit: bool = True,
     ):
         old_name = user.name
+        was_active = user.is_active
         result = await user.update(self.session, source, auto_commit=False)
+        if user.is_active != was_active:
+            # Include accounts already disabled when the cutoff column was added.
+            # Both changes commit or roll back with the activation flag.
+            user.sessions_revoked_us = max(
+                user.sessions_revoked_us or 0, time.time_ns() // 1000
+            )
         # Refresh denormalized ``user_name`` snapshots on usage rows so
         # dashboards reflect the new name. Bundled in the same
         # transaction as the user-row write so a rollback rolls back

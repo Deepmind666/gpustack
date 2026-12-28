@@ -1,15 +1,14 @@
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, Optional, ClassVar, List, Literal
 from uuid import uuid4
+from typing import Dict, Optional, ClassVar, List, Literal
 
 from pydantic import (
     ConfigDict,
     BaseModel,
     AliasChoices,
-    Field as PField,
-    field_validator,
     model_validator,
+    Field as PField,
 )
 from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
 from sqlmodel import SQLModel, Field
@@ -26,6 +25,52 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeSpec,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
+
+_IDENTITY_ENV = {
+    "GPUSTACK_ENVIRONMENT_ID",
+    "GPUSTACK_RUN_ID",
+    "GPUSTACK_SYSTEM_DISK_ORIGIN",
+    "GPUSTACK_DISK_DESCRIPTOR",
+}
+_IDENTITY_KEYS = _IDENTITY_ENV | {
+    "environmentId",
+    "environment_id",
+    "runId",
+    "run_id",
+    "systemDiskOrigin",
+    "system_disk_origin",
+    "systemDiskPersistent",
+    "system_disk_persistent",
+    "diskDescriptor",
+    "disk_descriptor",
+}
+_UNSUPPORTED_FIELDS = {
+    "privileged",
+    "securityContext",
+    "security_context",
+    "hostPath",
+    "host_path",
+    "mounts",
+    "volumeMounts",
+    "volume_mounts",
+    "volumes",
+    "additionalVolumes",
+    "additional_volumes",
+    "extraVolumes",
+    "extra_volumes",
+    "extraMounts",
+    "extra_mounts",
+    "extraVolumeMounts",
+    "extra_volume_mounts",
+    "capabilities",
+    "hostPID",
+    "hostIPC",
+    "hostNetwork",
+}
+
+
+def _identity() -> str:
+    return uuid4().hex
 
 
 class GPUInstancePort(BaseModel):
@@ -60,14 +105,6 @@ class GPUInstancePort(BaseModel):
     e.g. {"token": "..."} for JupyterLab. Server-side presentation metadata
     only; stripped before submitting the worker CR.
     """
-
-
-_ENVIRONMENT_ID = "GPUSTACK_ENVIRONMENT_ID"
-_RUN_ID = "GPUSTACK_RUN_ID"
-
-
-def _reserved_env(name: str) -> bool:
-    return name.partition("=")[0].strip().upper() in (_ENVIRONMENT_ID, _RUN_ID)
 
 
 class GPUInstanceEnvVar(BaseModel):
@@ -499,6 +536,7 @@ INTERRUPTED_PHASES = frozenset({GPUInstancePhase.STOPPED})
 # ``GPUInstance.id``. The downstream watcher resolves a CR back to its row by
 # reading this label first (falling back to namespace parsing).
 KUBERES_INSTANCE_ID_LABEL = "gpustack.ai/instance-id"
+KUBERES_RUN_ID_LABEL = "gpustack.ai/run-id"
 
 
 class GPUInstanceStatus(BaseModel):
@@ -644,7 +682,6 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
     """
 
     __tablename__ = 'gpu_instances'
-    __immutable_fields__ = ('environment_id', 'run_id')
     __table_args__ = (
         # Enforce unique constraint on (owner_principal_id, name) to ensure
         # each principal can only have one key with a given name.
@@ -658,13 +695,22 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = Field(default=None, primary_key=True)
 
-    # Created in the instance INSERT. Only a new start may replace run_id.
+    # Stable across restarts. A new run is allocated only when a start is accepted.
     environment_id: str = Field(
-        default_factory=lambda: uuid4().hex, max_length=32, unique=True, index=True
+        default_factory=_identity, max_length=32, unique=True, index=True
     )
     run_id: str = Field(
-        default_factory=lambda: uuid4().hex, max_length=32, unique=True, index=True
+        default_factory=_identity, max_length=32, unique=True, index=True
     )
+
+    # Only the initial launch may initialize this instance's private upper layer.
+    system_disk_origin: Optional[str] = Field(
+        default=None, max_length=32, nullable=True
+    )
+
+    @property
+    def system_disk_persistent(self) -> bool:
+        return self.system_disk_origin is not None
 
     # Record the cluster where the GPU instance is running for auditing and management purposes.
     cluster_id: Optional[int] = Field(
@@ -823,15 +869,6 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         """
         spec = self.spec.model_dump(by_alias=True, exclude_none=True)
 
-        # Inject only on the wire, including rebuilds and the un-stop patch.
-        # Legacy rows may already contain untrusted entries under these names.
-        spec["env"] = [
-            e for e in spec.get("env", []) if not _reserved_env(e["name"])
-        ] + [
-            {"name": _ENVIRONMENT_ID, "value": self.environment_id},
-            {"name": _RUN_ID, "value": self.run_id},
-        ]
-
         for port in spec.get("ports") or []:
             port.pop("accessParams", None)
 
@@ -846,26 +883,40 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
             if tmpl is not None:
                 volume["persistent"] = {"name": tmpl["name"]}
 
+        labels = {KUBERES_INSTANCE_ID_LABEL: str(self.id)}
+        # Strip untrusted legacy values even when the instance has no workspace.
+        if "env" in spec:
+            spec["env"] = [e for e in spec["env"] if e["name"] not in _IDENTITY_ENV]
+        if volume and volume.get("persistent"):
+            env = spec.setdefault("env", [])
+            env.extend(
+                [
+                    {"name": "GPUSTACK_ENVIRONMENT_ID", "value": self.environment_id},
+                    {"name": "GPUSTACK_RUN_ID", "value": self.run_id},
+                ]
+            )
+            if self.system_disk_persistent:
+                env.append(
+                    {
+                        "name": "GPUSTACK_SYSTEM_DISK_ORIGIN",
+                        "value": self.system_disk_origin,
+                    }
+                )
+        elif self.system_disk_persistent:
+            raise ValueError("Persistent system disk requires a workspace")
+        else:
+            # Preserve ephemeral images' environment while identifying launch retries.
+            labels[KUBERES_RUN_ID_LABEL] = self.run_id
+
         spec.pop("sshPublicKeys", None)
         spec["sshPublicKey"] = {"name": self.name}
 
         return {
             "metadata": {
                 "name": self.name,
-                "labels": {KUBERES_INSTANCE_ID_LABEL: str(self.id)},
+                "labels": labels,
             },
             "spec": spec,
-        }
-
-    def matches_launch(self, downstream: dict) -> bool:
-        """Do not adopt a same-name CR or observations from a previous boot."""
-        env = (downstream.get("spec") or {}).get("env") or []
-        identity = [
-            (e["name"], e.get("value")) for e in env if _reserved_env(e["name"])
-        ]
-        return len(identity) == 2 and dict(identity) == {
-            _ENVIRONMENT_ID: self.environment_id,
-            _RUN_ID: self.run_id,
         }
 
     def merge_from_kuberes(self, downstream: dict) -> GPUInstanceStatus:
@@ -895,6 +946,36 @@ class GPUInstanceUpdate(GPUInstanceBase):
         populate_by_name=True,
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_identity_input(cls, values):
+        if cls is GPUInstancePublic or not isinstance(values, dict):
+            return values
+        spec = values.get("spec")
+        volume = spec.get("volume") if isinstance(spec, dict) else None
+        for section in (values, spec, volume):
+            if not isinstance(section, dict):
+                continue
+            if _IDENTITY_KEYS.intersection(section):
+                raise ValueError(
+                    "Instance identity and system disk are assigned by the server"
+                )
+            if _UNSUPPORTED_FIELDS.intersection(section):
+                raise ValueError("Privileges and extra mounts are not supported")
+        return values
+
+    @model_validator(mode="after")
+    def reject_identity_env(self):
+        if not self.spec or not self.spec.env:
+            return self
+        clean = [e for e in self.spec.env if e.name not in _IDENTITY_ENV]
+        if len(clean) != len(self.spec.env):
+            if not isinstance(self, GPUInstancePublic):
+                raise ValueError("Instance identity and disk variables are reserved")
+            # A historical input must not appear as an editable environment variable.
+            self.spec = self.spec.model_copy(update={"env": clean})
+        return self
+
     spec: Optional[GPUInstanceSpec] = None
     """
     Optional full replacement specification for the GPU instance.
@@ -902,38 +983,10 @@ class GPUInstanceUpdate(GPUInstanceBase):
     The client PUTs the whole desired spec (every field except the instance
     ``name``). ``sshPublicKeys`` may change from any phase; changing any other
     field requires the instance to be Stopped and takes effect on the next
-    ``/start``. When ``spec.volume`` changes it is re-resolved to the
-    ``persistent_volume_id`` FK.
+    ``/start``. A stopped edit keeps the original volume, ephemeral capacity
+    and persistent mount path. A legacy template may become a reference
+    to the same volume.
     """
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_identity_fields(cls, data: Any) -> Any:
-        if cls is GPUInstancePublic or not isinstance(data, dict):
-            return data
-        for fields in (data, data.get("spec")):
-            if isinstance(fields, dict) and any(
-                _reserved_env(k)
-                or k.replace("_", "").lower() in ("environmentid", "runid")
-                for k in fields
-                if isinstance(k, str)
-            ):
-                raise ValueError("GPU instance identity is read-only")
-        return data
-
-    @field_validator("spec")
-    @classmethod
-    def reject_reserved_env(
-        cls, spec: Optional[GPUInstanceSpec]
-    ) -> Optional[GPUInstanceSpec]:
-        # Keep stored specs readable even if they predate the reservation.
-        if (
-            cls is not GPUInstancePublic
-            and spec
-            and any(_reserved_env(e.name) for e in spec.env or [])
-        ):
-            raise ValueError("GPU instance identity environment variables are reserved")
-        return spec
 
 
 class GPUInstanceCreate(GPUInstanceUpdate):
@@ -974,9 +1027,9 @@ class GPUInstancePublic(GPUInstanceCreate, PublicFields):
         populate_by_name=True,
     )
 
-    environment_id: str = PField(json_schema_extra={"readOnly": True})
-    run_id: str = PField(json_schema_extra={"readOnly": True})
-
+    environment_id: Optional[str] = None
+    run_id: Optional[str] = None
+    system_disk_persistent: bool = False
     creator_id: Optional[int] = None
     """
     Reference to the principal who created the GPU instance.

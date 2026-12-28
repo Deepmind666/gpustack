@@ -65,7 +65,7 @@ def create_input(**overrides):
 @pytest.mark.parametrize(
     "field,values",
     [
-        ("accelerator", ("0", "1.5", "-1", "9999999999")),
+        ("accelerator", ("", "0", "1.5", "-1", "9999999999")),
         ("acceleratorSlicedMemoryPercentage", (100,)),
         ("acceleratorPartitionedProfile", ("profile",)),
         ("cpu", ("25", "500m")),
@@ -115,8 +115,9 @@ def workload(row):
     }
     owner = dict(controller=True, uid="instance")
     primary = dict(name="main", state={"running": {}})
+    labels = cr["metadata"]["labels"].copy()
     pod = dict(
-        metadata=dict(uid="pod", ownerReferences=[owner]),
+        metadata=dict(uid="pod", ownerReferences=[owner], labels=labels),
         spec={"containers": [{"name": "sshd"}, main]},
         status=dict(phase="Pending", containerStatuses=[primary]),
     )
@@ -153,7 +154,8 @@ async def test_readback(session, monkeypatch, overcommit):
     pod_status = pod["status"]
     sshd = dict(name="sshd", state={"running": {}})
     for source, key, bad in (
-        (main, "env", []),
+        (main, "env", [{"name": "GPUSTACK_RUN_ID", "value": "stale"}]),
+        (pod["metadata"], "labels", {}),
         (pod["metadata"], "ownerReferences", []),
         (pod_status, "phase", "Failed"),
         (pod_status, "phase", "Succeeded"),

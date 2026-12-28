@@ -330,7 +330,9 @@ async def test_gpu_instance_create_allows_granted_cluster(monkeypatch):
         AsyncMock(return_value=granted_cluster),
     )
     monkeypatch.setattr(
-        gpu_instances_route, "_validate_create_obj", AsyncMock(return_value=None)
+        gpu_instances_route,
+        "_validate_create_obj",
+        AsyncMock(return_value=(None, False)),
     )
     # The create flow stamps the resolved instance-type snapshot onto the
     # instance; resolution is covered elsewhere, so stub it out here.

@@ -9,10 +9,11 @@ from kubernetes_asyncio.client.exceptions import ApiException
 from pydantic import BaseModel, Field
 
 from gpustack.api.exceptions import InvalidException
+from gpustack.gpu_instances import worker_identity
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypeSpec
 from gpustack.schemas.gpu_instances import (
-    KUBERES_INSTANCE_ID_LABEL,
+    KUBERES_RUN_ID_LABEL,
     GPUInstance,
     GPUInstanceResources,
 )
@@ -33,27 +34,27 @@ def validate_resources(
     if resources is None:
         return
     count = resources.accelerator
-    if not pool.acceleratable:
-        if count not in (None, "0"):
-            raise InvalidException(message="This instance type has no accelerators")
-        return
-    cards = 1 if count is None else _positive("accelerator", count)
+    if not pool.acceleratable and count not in (None, "0"):
+        raise InvalidException(message="This instance type has no accelerators")
+    cards = 1
+    if pool.acceleratable and count is not None:
+        cards = _positive("accelerator", count)
     if (
         resources.accelerator_sliced_memory_percentage
         or resources.accelerator_sliced_cores_percentage
         or resources.accelerator_partitioned_profile
-    ):
-        if cards != 1:
-            raise InvalidException(message="Slices and partitions require one card")
-        return
+    ) and (not pool.acceleratable or cards != 1):
+        raise InvalidException(message="Slices and partitions require one card")
     for field, suffix in (("cpu", ""), ("ram", "Gi")):
         value = getattr(resources, field)
         if value is None:
             continue
         _positive(field, value, suffix)
-        unit = getattr(pool.unit_resources, field, None) or "0"
+        unit = getattr(pool.unit_resources, field, None)
+        if unit is None and not pool.acceleratable:
+            continue
         try:
-            bound = parse_quantity(unit) * cards
+            bound = parse_quantity(unit or "0") * cards
         except (ValueError, DecimalException):
             bound = None
         if bound is None or not bound.is_finite() or bound <= 0:
@@ -112,9 +113,8 @@ async def read_workload(
         return None, None
     meta = cr["metadata"]
     if (
-        meta.get("labels", {}).get(KUBERES_INSTANCE_ID_LABEL) != str(instance.id)
-        or not meta.get("uid")
-        or not instance.matches_launch(cr)
+        not meta.get("uid")
+        or not worker_identity.matches(instance, cr)
         or meta.get("deletionTimestamp")
     ):
         raise ValueError("Unverified Instance")
@@ -127,7 +127,11 @@ async def read_workload(
         ):
             raise ValueError("Unverified Pod")
         (main,) = (c for c in pod["spec"]["containers"] if c["name"] == "main")
-        if not instance.matches_launch({"spec": main}):
+        spec = {**cr["spec"], "env": main.get("env")}
+        if not worker_identity.matches(instance, {**cr, "spec": spec}):
+            raise ValueError("Unverified main container")
+        pod_run = (metadata.get("labels") or {}).get(KUBERES_RUN_ID_LABEL)
+        if not worker_identity.retained(instance) and pod_run != instance.run_id:
             raise ValueError("Unverified Pod launch")
     return cr, pod
 
@@ -150,9 +154,11 @@ def pod_report(instance: GPUInstance, cr: dict, pod: Optional[dict]) -> Resource
             return ResourceReport(state="unavailable")
     main = next(c for c in pod["spec"]["containers"] if c["name"] == "main")
     resources = main["resources"]
-    (device,) = _EXCLUSIVE.intersection(resources["limits"])
+    (device,) = _EXCLUSIVE.intersection(resources["limits"]) or (None,)
     requests, limits = [
-        ContainerResources(accelerator=v[device], cpu=v["cpu"], ram=v["memory"])
+        ContainerResources(
+            accelerator=v[device] if device else "0", cpu=v["cpu"], ram=v["memory"]
+        )
         for v in (resources["requests"], resources["limits"])
     ]
     requested = instance.spec.resources

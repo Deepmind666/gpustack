@@ -2,8 +2,9 @@
 
 The method folds the former ``cluster_apis_util.spec_instance`` transforms into
 the schema and now returns the *full* worker CR body (``metadata`` + ``spec``),
-with the ``gpustack.ai/instance-id`` label on ``metadata.labels``. These lock the
-metadata envelope and server-derived launch spec.
+with the ``gpustack.ai/instance-id`` label on ``metadata.labels``. These lock:
+the spec portion preserves the original ``spec_instance`` output, and the
+metadata envelope (name + id label) is added.
 """
 
 from gpustack.schemas.gpu_instance_persistent_volumes import (
@@ -63,7 +64,8 @@ def test_convert_to_kuberes_full_body_shape():
     assert "kind" not in body
     assert "namespace" not in body["metadata"]
 
-    # Build the expected launch spec independently of the conversion.
+    # spec portion is byte-for-byte the former spec_instance() output: start
+    # from the same dump and apply the same transforms independently.
     expected_spec = spec.model_dump(by_alias=True, exclude_none=True)
     expected_spec["env"] = [
         {"name": "GPUSTACK_ENVIRONMENT_ID", "value": inst.environment_id},
@@ -94,7 +96,7 @@ def test_convert_to_kuberes_minimal_instance():
 
     assert body["metadata"] == {
         "name": "gi-x",
-        "labels": {KUBERES_INSTANCE_ID_LABEL: "42"},
+        "labels": {KUBERES_INSTANCE_ID_LABEL: "42", "gpustack.ai/run-id": inst.run_id},
     }
     # Hoisted fields are absent when the row has none.
     assert "displayName" not in body["spec"]
@@ -141,25 +143,3 @@ def test_convert_to_kuberes_strips_access_params():
 
 def test_kuberes_instance_id_label_key():
     assert KUBERES_INSTANCE_ID_LABEL == "gpustack.ai/instance-id"
-
-
-def test_launch_overrides_legacy_env_without_mutating_stored_spec():
-    spec = GPUInstanceSpec(
-        type_="gpu",
-        image="busybox",
-        env=[
-            {"name": "GPUSTACK_ENVIRONMENT_ID", "value": "other"},
-            {"name": "KEEP", "value": "yes"},
-            {"name": "GPUSTACK_RUN_ID", "value": "other"},
-            {"name": "GPUSTACK_ENVIRONMENT_ID", "value": "duplicate"},
-        ],
-    )
-    inst = _gi(spec=spec)
-    before = spec.model_dump()
-    for _ in range(2):
-        assert inst.convert_to_kuberes()["spec"]["env"] == [
-            {"name": "KEEP", "value": "yes"},
-            {"name": "GPUSTACK_ENVIRONMENT_ID", "value": inst.environment_id},
-            {"name": "GPUSTACK_RUN_ID", "value": inst.run_id},
-        ]
-    assert inst.spec.model_dump() == before

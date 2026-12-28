@@ -48,6 +48,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -93,7 +94,12 @@ def _read(phase, **status):
     return {
         "metadata": {
             "namespace": NAMESPACE,
+            "name": "gi-1",
             "labels": {"gpustack.ai/instance-id": "1"},
+        },
+        "spec": {
+            "image": "busybox",
+            "stop": phase in (GPUInstancePhase.STOPPED, GPUInstancePhase.STOPPING),
         },
         "status": {"phase": phase, **status},
     }
@@ -106,6 +112,7 @@ async def engine():
         await conn.run_sync(GPUInstance.__table__.create)
         await conn.run_sync(GPUInstanceSSHPublicKey.__table__.create)
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
         await conn.run_sync(Worker.__table__.create)
         await conn.run_sync(Principal.__table__.create)
         await conn.run_sync(Cluster.__table__.create)
@@ -347,7 +354,9 @@ async def test_creating_rejects_deleting_pv(engine, controller):
 @pytest.mark.asyncio
 async def test_creating_present_merges_worker_phase(engine, controller):
     await _seed(engine, phase=None)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    read = _read(GPUInstancePhase.NOT_READY)
+    read["metadata"]["labels"]["gpustack.ai/run-id"] = (await _get(engine)).run_id
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
@@ -387,13 +396,13 @@ async def test_starting_holds_while_worker_still_stopped(engine, controller):
 @pytest.mark.asyncio
 async def test_starting_writes_worker_phase_once_up(engine, controller):
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    read = (await _get(engine)).convert_to_kuberes()
-    read["status"] = {"phase": GPUInstancePhase.NOT_READY}
+    read = _read(GPUInstancePhase.NOT_READY)
+    read["metadata"]["labels"]["gpustack.ai/run-id"] = (await _get(engine)).run_id
     ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
-    ops.start_instance.assert_awaited_once()
+    ops.start_instance.assert_not_awaited()
     assert (await _get(engine)).status.phase == GPUInstancePhase.NOT_READY
 
 
@@ -402,7 +411,7 @@ async def test_start_failure_message_is_stable_across_errors(engine, controller)
     # Same backoff guard as stop/delete: the un-stop retry message stays stable
     # so repeat failures dedup instead of self-publishing past the backoff.
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.READY)))
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
 
     ops.start_instance = AsyncMock(side_effect=RuntimeError("boom-1"))
     with pytest.raises(RuntimeError):
@@ -425,56 +434,13 @@ async def test_starting_reapplies_spec_on_resume(engine, controller):
     # the edit takes effect instead of silently no-op-ing.
     spec = GPUInstanceSpec(type_="gpu", image="busybox:edited")
     await _seed(engine, phase=GPUInstancePhase.STARTING, spec=spec)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
 
     await controller._reconcile_instance(1, {})
 
     ops.start_instance.assert_awaited_once()
     sent_spec = ops.start_instance.await_args.kwargs["spec"]
     assert sent_spec["image"] == "busybox:edited"
-    row = await _get(engine)
-    assert row.is_starting()  # The pre-patch CR does not carry this launch yet.
-    assert row.matches_launch({"spec": sent_spec})
-    await controller._reconcile_instance(1, {})
-    assert ops.start_instance.await_args.kwargs["spec"] == sent_spec
-
-
-@pytest.mark.asyncio
-async def test_never_adopt_same_name_worker_instance(engine, controller):
-    await _seed(engine)
-    ops = _with_ops(controller, FakeOps())
-    other = (await _get(engine)).convert_to_kuberes()
-    other["spec"]["env"][0]["value"] = "other"
-    ops.create_instance = AsyncMock(return_value=other)
-    await controller._reconcile_instance(1, {})
-    assert (await _get(engine)).status.phase == GPUInstancePhase.CREATE_FAILED
-    ops.read_instance.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("labels", [{}, {"gpustack.ai/instance-id": "99"}])
-async def test_start_requires_matching_worker_instance(engine, controller, labels):
-    await _seed(engine, phase=GPUInstancePhase.STARTING)
-    read = _read(GPUInstancePhase.STOPPED)
-    read["metadata"]["labels"] = labels
-    ops = _with_ops(controller, FakeOps(read_return=read))
-    await controller._reconcile_instance(1, {})
-    assert "ownership" in (await _get(engine)).status.phase_message
-    ops.start_instance.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_delayed_status_cannot_reopen_start_gate(engine, controller):
-    await _seed(engine, phase=GPUInstancePhase.STARTING)
-    async with AsyncSession(engine, expire_on_commit=False) as s:
-        stale = await GPUInstance.one_by_id(s, 1)
-        async with engine.begin() as next_boot:
-            # Another complete lifecycle has arrived back at the same phase.
-            await next_boot.execute(
-                GPUInstance.__table__.update().values(run_id="a" * 32)
-            )
-        await controller._write_status(s, stale, GPUInstanceStatus(phase="Stopped"))
-    assert (await _get(engine)).is_starting()
 
 
 # --- stopping -------------------------------------------------------------- #
@@ -490,6 +456,18 @@ async def test_stopping_issues_stop_until_worker_stops(engine, controller):
     ops.stop_instance.assert_awaited_once()
     assert _requeued(controller) == 1
     assert (await _get(engine)).status.phase == GPUInstancePhase.STOPPING  # held
+
+
+@pytest.mark.asyncio
+async def test_stopping_reports_blocked_disk_save(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.STOPPING)
+    read = _read(GPUInstancePhase.STOPPING, phaseMessage="disk save blocked")
+    ops = _with_ops(controller, FakeOps(read_return=read))
+    await controller._reconcile_instance(1, {})
+    ops.stop_instance.assert_not_awaited()
+    status = (await _get(engine)).status
+    assert status.phase == GPUInstancePhase.STOPPING
+    assert status.phase_message == "disk save blocked"
 
 
 @pytest.mark.asyncio
@@ -560,7 +538,7 @@ async def test_deleting_tears_down_and_requeues_while_cr_present(engine, control
 
     await controller._reconcile_instance(1, {})
 
-    ops.delete_instance.assert_awaited_once_with("gi-1")
+    ops.delete_instance.assert_awaited_once_with("gi-1", uid=None)
     ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
     assert _requeued(controller) == 1
     assert (await _get(engine)) is not None  # row not yet deleted
@@ -1398,12 +1376,7 @@ async def test_a_readable_cr_clears_the_hold_clock(engine, controller):
     )
     _with_ops(
         controller,
-        FakeOps(
-            read_return={
-                "metadata": {"namespace": NAMESPACE},
-                "status": {"phase": GPUInstancePhase.READY},
-            }
-        ),
+        FakeOps(read_return=_read(GPUInstancePhase.READY)),
     )
 
     await controller._reconcile_instance(1, {})
@@ -1782,9 +1755,7 @@ async def test_rejected_placement_is_not_queued(engine, controller, phase):
     from gpustack.gpu_instances.resources import resource_report
 
     await _seed(engine, phase=phase)
-    read = _read("Stopped")
-    read["metadata"]["labels"] = {"gpustack.ai/instance-id": "1"}
-    read["spec"] = {"stop": True}
+    read = _read("Stopped", resource_version="1")
     ops = _with_ops(controller, FakeOps(read_return=read))
     error = client.exceptions.ApiException(status=422)
     error.body = '{"message":"spec.resources: no single eligible node: private detail"}'

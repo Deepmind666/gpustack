@@ -22,6 +22,7 @@ from gpustack.api.exceptions import (
     InvalidException,
     UnauthorizedException,
     BadRequestException,
+    PreconditionFailedException,
 )
 from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
@@ -35,9 +36,11 @@ from gpustack.api.auth import (
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
     authorize_login,
+    get_user_from_jwt_token,
     is_policy_rejection,
 )
-from gpustack.server.deps import CurrentUserDep, SessionDep
+from gpustack.server.db import async_session
+from gpustack.server.deps import CurrentUserDep, ExpectedActor, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
 from gpustack.server.services import (
     RevokedSessionService,
@@ -1644,8 +1647,29 @@ def _delete_session_cookies(
         )
 
 
+async def _check_logout_actor(request: Request, actor: List[str]) -> None:
+    # Only the session cookie will be revoked. An API key or another
+    # authentication method cannot establish the owner of that cookie.
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    occurrences = sum(
+        part.partition("=")[0].strip() == SESSION_COOKIE_NAME
+        for header in request.headers.getlist("cookie")
+        for part in header.split(";")
+    )
+    if token and occurrences == 1:
+        async with async_session() as session:
+            user = await get_user_from_jwt_token(
+                session, request.app.state.jwt_manager, token
+            )
+            if user and user.is_active and actor == [str(user.id)]:
+                return
+    raise PreconditionFailedException(message="The authenticated actor has changed")
+
+
 @router.post("/logout")
-async def logout(request: Request):
+async def logout(request: Request, actor: ExpectedActor = None):
+    if actor is not None:
+        await _check_logout_actor(request, actor)
     try:
         await _revoke_session_cookie(request)
     except Exception:

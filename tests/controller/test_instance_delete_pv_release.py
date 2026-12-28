@@ -28,6 +28,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -39,6 +40,7 @@ async def engine():
     e = create_async_engine("sqlite+aiosqlite://")
     async with e.begin() as conn:
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
     yield e
     await e.dispose()
 
