@@ -102,6 +102,8 @@ AUDITED_SPECIALIZED_TENANT_TABLES: FrozenSet[str] = frozenset(
         "personal_volume_bindings",
         # Internal authentication table (never exposed through CRUD routes).
         "user_passwords",
+        # Internal save ledger; the table has no CRUD endpoint.
+        "gpu_instance_versions",
     }
 )
 
