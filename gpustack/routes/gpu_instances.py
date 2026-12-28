@@ -236,7 +236,11 @@ async def create_gpu_instance(
         )
 
 
-@router.put("/{id}", response_model=GPUInstancePublic)
+@router.put(
+    "/{id}",
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def update_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -265,7 +269,12 @@ async def update_gpu_instance(
         return await _to_public_with_type(session, ret)
 
 
-@router.delete("/{id}", status_code=202, response_model=GPUInstancePublic)
+@router.delete(
+    "/{id}",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def delete_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -282,7 +291,12 @@ async def delete_gpu_instance(
     )
 
 
-@router.put("/{id}/stop", status_code=202, response_model=GPUInstancePublic)
+@router.put(
+    "/{id}/stop",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def stop_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -299,7 +313,12 @@ async def stop_gpu_instance(
     )
 
 
-@router.put("/{id}/start", status_code=202, response_model=GPUInstancePublic)
+@router.put(
+    "/{id}/start",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def start_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,

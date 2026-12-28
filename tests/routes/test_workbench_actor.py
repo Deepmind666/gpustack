@@ -26,11 +26,11 @@ from gpustack.schemas.revoked_sessions import RevokedSession
 from gpustack.schemas.user_passwords import UserPassword
 from gpustack.schemas.workers import Worker
 from gpustack.security import JWTManager, generate_secret_key
-from gpustack.server import db
+from gpustack.server import cache, db
 
 
 @pytest.mark.asyncio
-async def test_personal_creates_check_authenticated_actor_before_writing(monkeypatch):
+async def test_workbench_checks_authenticated_actor_before_writing(monkeypatch):
     models = (
         Principal,
         PrincipalMembership,
@@ -47,10 +47,11 @@ async def test_personal_creates_check_authenticated_actor_before_writing(monkeyp
     )
     engine = create_async_engine("sqlite+aiosqlite://")
     monkeypatch.setattr(db, "engine", engine, raising=False)
+    await cache.cache.clear()
     monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID", None)
     monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID_INITIALIZED", False)
     app = FastAPI()
-    app.state.server_config = SimpleNamespace()
+    app.state.server_config = SimpleNamespace(external_auth_type=None)
     app.state.jwt_manager = JWTManager(generate_secret_key())
     register_handlers(app)
     app.include_router(api_router)
@@ -149,5 +150,56 @@ async def test_personal_creates_check_authenticated_actor_before_writing(monkeyp
                     assert all(
                         row.owner_principal_id == row.creator_id == 1 for row in rows
                     )
+            await _check_mutations(client, header, expected, as_user)
+            await _check_logout(client, header, expected, as_user)
     finally:
+        await cache.cache.clear()
         await engine.dispose()
+
+
+async def _check_mutations(client, header, expected, as_user):
+    for changed in ("student-b", "administrator"):
+        as_user(client, changed)
+        for method, path, body in (
+            ("PUT", "gpu-instances/1", {"displayName": "stale"}),
+            ("PUT", "gpu-instances/1/start", None),
+            ("PUT", "gpu-instances/1/stop", None),
+            ("DELETE", "gpu-instances/1", None),
+            ("DELETE", "gpu-instance-ssh-public-keys/1", None),
+        ):
+            denied = await client.request(
+                method, f"/v2/{path}", headers={header: expected}, json=body
+            )
+            assert denied.status_code == 412, denied.text
+    as_user(client, "student-a")
+    denied = await client.delete(
+        "/v2/gpu-instances/1", headers=[(header, expected), (header, "2")]
+    )
+    assert denied.status_code == 412
+    async with db.async_session() as session:
+        instance = await session.get(GPUInstance, 1)
+        assert instance.display_name != "stale" and instance.deleted_at is None
+        assert (await session.get(GPUInstanceSSHPublicKey, 1)).deleted_at is None
+
+
+async def _check_logout(client, header, expected, as_user):
+    as_user(client, "student-b")
+    cookie = client.cookies.get(SESSION_COOKIE_NAME)
+    for headers in (
+        {header: expected},
+        {
+            header: "2",
+            "cookie": f"{SESSION_COOKIE_NAME}=a; {SESSION_COOKIE_NAME}={cookie}",
+        },
+        [(header, "2"), (header, expected)],
+    ):
+        denied = await client.post("/auth/logout", headers=headers)
+        assert denied.status_code == 412 and "set-cookie" not in denied.headers
+        profile = await client.get("/v2/users/me")
+        assert profile.status_code == 200 and profile.json()["id"] == 2
+    async with db.async_session() as session:
+        assert not (await session.exec(select(RevokedSession))).all()
+    accepted = await client.post("/auth/logout", headers={header: "2"})
+    assert accepted.status_code == 200 and "set-cookie" in accepted.headers
+    client.cookies.set(SESSION_COOKIE_NAME, cookie)
+    assert (await client.get("/v2/users/me")).status_code == 401

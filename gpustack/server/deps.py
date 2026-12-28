@@ -1,4 +1,4 @@
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 from fastapi import Depends, Header
 from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.schemas.users import User
@@ -20,16 +20,18 @@ TenantContextDep = Annotated[TenantContext, Depends(get_tenant_context)]
 PlatformAdminDep = Annotated[TenantContext, Depends(require_platform_admin)]
 
 EXPECTED_ACTOR_HEADER = "X-GPUStack-Expected-Actor"
+ExpectedActor = Annotated[Optional[List[str]], Header(alias=EXPECTED_ACTOR_HEADER)]
 
 
 async def require_expected_actor(
     ctx: TenantContextDep,
-    actor: Annotated[Optional[int], Header(alias=EXPECTED_ACTOR_HEADER, gt=0)] = None,
+    actor: ExpectedActor = None,
 ) -> None:
     """Apply the caller's precondition to the authenticated personal context."""
     if actor is not None and (
-        ctx.user.id != actor
-        or ctx.current_principal_id != actor
+        actor != [str(ctx.user.id)]
+        or ctx.current_principal_id != ctx.user.id
         or not ctx.current_is_personal_scope
+        or ctx.user.is_admin
     ):
         raise PreconditionFailedException(message="The authenticated actor has changed")

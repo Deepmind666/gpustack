@@ -174,7 +174,7 @@ async def update_gpu_instance_ssh_public_key(
         return ret
 
 
-@router.delete("/{id}")
+@router.delete("/{id}", dependencies=[Depends(require_expected_actor)])
 async def delete_gpu_instance_ssh_public_key(
     session: SessionDep,
     ctx: TenantContextDep,
