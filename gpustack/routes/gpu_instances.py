@@ -430,9 +430,7 @@ async def _resolve_volume(
     owner_principal_id: int,
     volume: Optional[GPUInstanceVolume],
 ) -> Optional[int]:
-    """Validate a ``spec.volume`` selection and resolve it to a
-    ``persistent_volume_id``. Shared by create and the stopped-instance spec
-    update.
+    """Resolve ``spec.volume`` to a ``persistent_volume_id`` at creation only.
 
     - ``spec.volume`` is required, and exactly one of ``ephemeral``,
       ``persistent``, ``persistentTemplate`` must be set.
@@ -661,6 +659,50 @@ def _build_create_source(
     return source
 
 
+async def _validate_volume_edit(
+    session: AsyncSession, instance: GPUInstance, spec: GPUInstanceSpec
+):
+    """Keep the stopped Worker's mount identifiable on resume and deletion."""
+    original = instance.spec.volume
+    requested = spec.volume
+    volume_id = instance.persistent_volume_id
+    if volume_id is not None and spec.volume_mount != instance.spec.volume_mount:
+        raise InvalidException(
+            message="Cannot change an existing persistent volume mount path"
+        )
+    if requested == original:
+        return
+    # A capacity edit keeps the same ephemeral storage kind. Exclude mixed
+    # selections without running the create path, which can provision a PV.
+    if (
+        volume_id is None
+        and original
+        and original.ephemeral
+        and requested
+        and requested.ephemeral
+        and requested == GPUInstanceVolume(ephemeral=requested.ephemeral)
+    ):
+        return
+    # An old template can be retained as a direct reference. A different
+    # volume reusing its name must never replace the original database row.
+    template = original and original.persistent_template
+    if (
+        volume_id is not None
+        and template
+        and requested == GPUInstanceVolume(persistent={"name": template.name})
+    ):
+        pv = await session.get(GPUInstancePersistentVolume, volume_id)
+        if (
+            pv
+            and pv.owner_principal_id == instance.owner_principal_id
+            and pv.name == template.name
+            and not pv.deleted_at
+            and not pv.is_deleting()
+        ):
+            return
+    raise InvalidException(message="Cannot replace an existing GPU instance volume")
+
+
 async def _build_update_source(
     session: AsyncSession,
     ctx: TenantContext,
@@ -681,13 +723,8 @@ async def _build_update_source(
       takes effect on the next ``/start`` when the controller re-applies the
       spec to the worker CR.
 
-    Existing persistent volumes keep their mount path, even when stopped.
-    When ``spec.volume`` changes (only possible while Stopped) it is re-resolved
-    to a ``persistent_volume_id`` FK (same rules as create); an unchanged volume
-    keeps the existing FK. A volume swap only re-points the FK; it never deletes
-    the previously bound persistent volume (that could destroy user data), so an
-    auto-provisioned template PV left behind by a swap must be removed
-    explicitly via the PV delete endpoint.
+    A stopped edit keeps the original volume identity. Converting a legacy
+    template into a reference to the same volume preserves the existing FK.
     """
     source: dict = {}
 
@@ -714,34 +751,16 @@ async def _build_update_source(
             source["spec"] = new_spec
             return source
 
-        # This path also identifies the existing Worker during resume and deletion.
-        if (
-            existing_obj.persistent_volume_id
-            and new_spec.volume_mount != existing_obj.spec.volume_mount
-        ):
-            raise InvalidException(
-                message="Cannot change an existing persistent volume mount path"
-            )
+        await _validate_volume_edit(session, existing_obj, new_spec)
         if await retaining_edit(session, ctx, existing_obj, new_spec):
             source["spec"] = new_spec
             return source
-        managed_id = await enforce(session, ctx, existing_obj, edit=new_spec)
-        if managed_id is not None:
-            persistent_volume_id = managed_id
-        elif new_spec.volume == existing_obj.spec.volume:
-            persistent_volume_id = existing_obj.persistent_volume_id
-        else:
-            persistent_volume_id = await _resolve_volume(
-                session,
-                ctx,
-                owner_principal_id=existing_obj.owner_principal_id,
-                volume=new_spec.volume,
-            )
+        await enforce(session, ctx, existing_obj, edit=new_spec)
         # Resolve {{generated_*}} placeholders in the accepted spec, same as at
         # create: the stored spec must carry concrete values.
         substitute_generated_placeholders(new_spec)
         source["spec"] = new_spec
-        source["persistent_volume_id"] = persistent_volume_id
+        source["persistent_volume_id"] = existing_obj.persistent_volume_id
         # Re-stamp the type snapshot ONLY when the referenced type changed. An
         # edit to any other field (image, resources, volume) keeps the original
         # pinned snapshot, so an unrelated edit neither rebinds the instance's
@@ -826,7 +845,8 @@ async def _transition_to_phase(
     if action == "stop":
         if not expected_run or expected_run != ret.run_id:
             raise ConflictException(
-                message="Run changed or runId missing. Refresh before stopping."
+                message="Run changed or runId missing. Refresh before stopping.",
+                details={"code": "instance_run_mismatch"},
             )
         if current_phase is None or current_phase in _STOP_DISALLOWED_FROM:
             raise InvalidException(
@@ -849,11 +869,13 @@ async def _transition_to_phase(
     elif action == "delete":
         if expected_match != [f'"{ret.run_id}"']:
             raise ConflictException(
-                message="If-Match must contain the current quoted runId. Refresh before deleting."
+                message="If-Match must contain the current quoted runId. Refresh before deleting.",
+                details={"code": "instance_run_mismatch"},
             )
         if await legacy_release(session, ret):
             raise ConflictException(
-                message="Retain the legacy volume before deletion (releaseWithInstance)"
+                message="Retain the legacy volume before deletion (releaseWithInstance)",
+                details={"code": "legacy_volume_release"},
             )
 
     source = _build_update_phase_source(ret, target_phase)
