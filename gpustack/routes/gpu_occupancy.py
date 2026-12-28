@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from cachetools import TTLCache
@@ -129,20 +130,20 @@ async def _running(ctx: TenantContext) -> Tuple[List[Row], Dict[tuple, Row]]:
 
 
 # Share in-flight reads and short-lived samples, never authorization or names.
-# Expiration starts at dispatch, so a 200ms scrape still fits a one-second tick.
-_samples = TTLCache(maxsize=256, ttl=0.9)
+# The request's second determines freshness. TTL only evicts inactive entries.
+_samples = TTLCache(maxsize=256, ttl=2)
 _EXCLUSIVE = 1  # worker/v1alpha1 DeviceAllocationModeExclusive
 
 
-async def _sample(key: tuple, fetch: Callable[[], Awaitable[dict]]) -> tuple:
+async def _sample(tick: int, key: tuple, fetch: Callable[[], Awaitable[dict]]) -> tuple:
     async def collect():
         readings = await fetch()
         return readings, datetime.now(timezone.utc)
 
-    task = _samples.get(key)
-    if task is None or task.cancelled():
+    previous, task = _samples.get(key, (-1, None))
+    if task is None or task.cancelled() or (task.done() and previous < tick):
         task = asyncio.create_task(collect())
-        _samples[key] = task
+        _samples[key] = (tick, task)
     return await asyncio.shield(task)
 
 
@@ -167,11 +168,12 @@ def _worker_slots(worker: Optional[Row], cards: list) -> Optional[Dict[str, int]
 
 
 async def _read_cards(
-    row: Row, worker: Optional[Row], cards: list, port: int
+    row: Row, worker: Optional[Row], cards: list, port: int, tick: int
 ) -> Dict[str, CardReading]:
     slots = _worker_slots(worker, cards)
     if slots:
         readings, collected_at = await _sample(
+            tick,
             (
                 "worker",
                 worker.cluster_id,
@@ -189,6 +191,7 @@ async def _read_cards(
         }
 
     readings, _ = await _sample(
+        tick,
         (
             "instance",
             row.cluster_id,
@@ -208,12 +211,14 @@ async def _read_cards(
     return readings
 
 
-async def _project(row: Row, worker: Optional[Row], port: int) -> OccupiedInstance:
+async def _project(
+    row: Row, worker: Optional[Row], port: int, tick: int
+) -> OccupiedInstance:
     cards = sorted(
         (card for group in row.status.allocations for card in group.accelerators or []),
         key=lambda card: card.index,
     )
-    readings = await _read_cards(row, worker, cards, port)
+    readings = await _read_cards(row, worker, cards, port, tick)
     detail = row.type_status and row.type_status.detail
     output = []
     for card in cards:
@@ -251,11 +256,16 @@ async def get_gpu_occupancy(
         raise ForbiddenException(message="A personal student session is required")
 
     response.headers["Cache-Control"] = "private, no-store"
+    # A cold database lookup can consume part of the first polling period.
+    # Time the request before that work so the next tick gets a fresh reading.
+    tick = int(monotonic())
     rows, workers = await _running(ctx)
     port = request.app.state.server_config.get_api_port()
     instances = await asyncio.gather(
         *(
-            _project(row, workers.get((row.cluster_id, row.status.node_name)), port)
+            _project(
+                row, workers.get((row.cluster_id, row.status.node_name)), port, tick
+            )
             for row in rows
         )
     )

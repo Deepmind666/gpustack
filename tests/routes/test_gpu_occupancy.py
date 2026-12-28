@@ -174,7 +174,9 @@ async def test_visible_students_only_and_public_fields(db):
 
 
 @pytest.mark.asyncio
-async def test_cache_never_grants_access_or_retains_deleted_instance(db):
+async def test_cache_never_grants_access_or_retains_deleted_instance(db, monkeypatch):
+    monkeypatch.setattr(board, "monotonic", lambda: 10.25)
+
     async def load(ctx):
         return (await board.get_gpu_occupancy(request(), Response(), ctx)).instances
 
@@ -238,7 +240,7 @@ async def test_no_whole_device_value_for_slices_or_wrong_device(db, mode, uid):
     [row] = rows
     card = row.status.allocations[0].accelerators[0]
     card.mode, card.id = mode, uid
-    item = await board._project(row, workers[(1, "node-a")], 30080)
+    item = await board._project(row, workers[(1, "node-a")], 30080, tick=1)
     assert all(card.utilization is None for card in item.cards)
     board.read_worker.assert_not_awaited()
 
@@ -246,9 +248,18 @@ async def test_no_whole_device_value_for_slices_or_wrong_device(db, mode, uid):
 @pytest.mark.asyncio
 async def test_refresh_never_substitutes_old_values_for_failed_sample(db, monkeypatch):
     clock = [0.0]
+    monkeypatch.setattr(board, "monotonic", lambda: clock[0])
     monkeypatch.setattr(
-        board, "_samples", board.TTLCache(8, ttl=0.9, timer=lambda: clock[0])
+        board, "_samples", board.TTLCache(8, ttl=2, timer=lambda: clock[0])
     )
+    original = board._running
+
+    async def cold_start(ctx):
+        if clock[0] == 0:
+            clock[0] = 0.25
+        return await original(ctx)
+
+    monkeypatch.setattr(board, "_running", cold_start)
     board.read_worker.side_effect = [{0: 88, 1: 21}, {}, {1: 0}]
     for second, expected in enumerate([[21, 88], [None, None], [0, None]]):
         clock[0] = float(second)
