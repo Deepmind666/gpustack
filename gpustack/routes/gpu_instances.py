@@ -173,42 +173,6 @@ async def get_gpu_instance(
     )
 
 
-async def _workload_cluster(
-    session: AsyncSession, ctx: TenantContext, instance: GPUInstance
-) -> Cluster:
-    cluster = await Cluster.one_by_id(session, instance.cluster_id)
-    assert_cluster_visible(ctx, cluster)
-    if cluster.deleted_at:
-        raise NotFoundException(message="Cluster not found")
-    assert_cluster_gpu_service(cluster)
-    return cluster
-
-
-async def _workload_ops(
-    request: Request, session: AsyncSession, ctx: TenantContext, instance: GPUInstance
-) -> ClusterOps:
-    cluster = await _workload_cluster(session, ctx, instance)
-    principal = await Principal.one_by_id(session, instance.owner_principal_id)
-    if not principal:
-        raise NotFoundException(message="GPU instance unavailable")
-    return ClusterOps(
-        server_api_port=request.app.state.server_config.get_api_port(),
-        cluster_id=cluster.id,
-        cluster_registration_token=cluster.registration_token,
-        cluster_owner_principal_identifier=principal_namespace_identifier(principal),
-    )
-
-
-@router.get("/{id}/resources", response_model=resource_api.ResourceReport)
-async def get_instance_resources(
-    request: Request, session: SessionDep, ctx: TenantContextDep, id: int
-) -> resource_api.ResourceReport:
-    instance = ensure_visible(await GPUInstance.one_by_id(session, id), ctx)
-    async with await _workload_ops(request, session, ctx, instance) as ops:
-        report = await resource_api.resource_report(ops, instance)
-        return report.model_copy(update={"run_id": instance.run_id})
-
-
 @router.post("", response_model=GPUInstancePublic)
 async def create_gpu_instance(
     session: SessionDep,
@@ -365,6 +329,42 @@ async def start_gpu_instance(
         target_phase=GPUInstancePhase.STARTING,
         fail_message="Failed to start GPU instance",
     )
+
+
+async def _workload_cluster(
+    session: AsyncSession, ctx: TenantContext, instance: GPUInstance
+) -> Cluster:
+    cluster = await Cluster.one_by_id(session, instance.cluster_id)
+    assert_cluster_visible(ctx, cluster)
+    if cluster.deleted_at:
+        raise NotFoundException(message="Cluster not found")
+    assert_cluster_gpu_service(cluster)
+    return cluster
+
+
+async def _workload_ops(
+    request: Request, session: AsyncSession, ctx: TenantContext, instance: GPUInstance
+) -> ClusterOps:
+    cluster = await _workload_cluster(session, ctx, instance)
+    principal = await Principal.one_by_id(session, instance.owner_principal_id)
+    if not principal:
+        raise NotFoundException(message="GPU instance unavailable")
+    return ClusterOps(
+        server_api_port=request.app.state.server_config.get_api_port(),
+        cluster_id=cluster.id,
+        cluster_registration_token=cluster.registration_token,
+        cluster_owner_principal_identifier=principal_namespace_identifier(principal),
+    )
+
+
+@router.get("/{id}/resources", response_model=resource_api.ResourceReport)
+async def get_instance_resources(
+    request: Request, session: SessionDep, ctx: TenantContextDep, id: int
+) -> resource_api.ResourceReport:
+    instance = ensure_visible(await GPUInstance.one_by_id(session, id), ctx)
+    async with await _workload_ops(request, session, ctx, instance) as ops:
+        report = await resource_api.resource_report(ops, instance)
+        return report.model_copy(update={"run_id": instance.run_id})
 
 
 def ensure_visible(obj: GPUInstance, ctx: TenantContext) -> GPUInstance:

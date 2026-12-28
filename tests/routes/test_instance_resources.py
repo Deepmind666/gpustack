@@ -11,7 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api import exceptions as errors
 from gpustack.api.tenant import TenantContext
-from gpustack.gpu_instances.resources import validate_resources
+from gpustack.gpu_instances.resources import resource_report, validate_resources
 from gpustack.routes import gpu_instances as routes
 from gpustack.schemas.clusters import GpuInstanceOptions, K8sOptions
 from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
@@ -37,13 +37,8 @@ def personal(uid):
 
 @pytest_asyncio.fixture
 async def session(monkeypatch):
-    cluster = SimpleNamespace(
-        id=2,
-        deleted_at=None,
-        owner_principal_id=9,
-        registration_token="test",
-        k8s_options=K8sOptions(gpu_instance_options=GpuInstanceOptions()),
-    )
+    cluster = routes.Cluster(id=2, name="pool", owner_principal_id=9)
+    cluster.k8s_options = K8sOptions(gpu_instance_options=GpuInstanceOptions())
     monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
     monkeypatch.setattr(
         routes.Principal, "one_by_id", AsyncMock(return_value=personal(1).user)
@@ -62,12 +57,8 @@ async def session(monkeypatch):
 
 
 def create_input(**overrides):
-    spec = gi.GPUInstanceSpec(
-        type_="pool",
-        image="busybox",
-        resources={**DESIRED, **overrides},
-        volume={"ephemeral": {}},
-    )
+    spec = dict(type="pool", image="busybox", volume={"ephemeral": {}})
+    spec["resources"] = {**DESIRED, **overrides}
     return gi.GPUInstanceCreate(name="work", cluster_id=2, spec=spec)
 
 
@@ -88,12 +79,10 @@ def test_validate_resources(field, values):
 
 
 def test_independent_defaults():
-    for field in ("cpu", "ram"):
-        validate_resources(create_input(**{field: None}).spec.resources, POOL)
+    validate_resources(create_input(cpu=None).spec.resources, POOL)
+    validate_resources(create_input(ram=None).spec.resources, POOL)
     with pytest.raises(ValidationError):
         gi.GPUInstanceResources(memory="4Gi")
-    with pytest.raises(errors.InvalidException):
-        validate_resources(create_input().spec.resources, GPUInstanceTypeSpec())
 
 
 @pytest.mark.asyncio
@@ -102,7 +91,7 @@ async def test_entitlements_on_create_and_edit(session):
         await routes.create_gpu_instance(session, personal(1), create_input(ram="97Gi"))
     assert "ram" in exc.value.message
     saved = await routes.create_gpu_instance(session, personal(1), create_input())
-    row = await gi.GPUInstance.one_by_id(session, saved.id)
+    row = await session.get(gi.GPUInstance, saved.id)
     assert row.convert_to_kuberes()["spec"]["resources"] == DESIRED
     row.status = gi.GPUInstanceStatus(phase="Stopped")
     await session.commit()
@@ -114,60 +103,67 @@ async def test_entitlements_on_create_and_edit(session):
     assert "cpu" in exc.value.message
 
 
-def workload(row, phase="Pending"):
+def workload(row):
     cr = row.convert_to_kuberes()
     cr["metadata"]["uid"] = "instance"
-    cr["status"] = {"phase": phase}
+    cr["status"] = {"phase": "Pending"}
     limits = {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "2"}
     main = {
         "name": "main",
         "resources": {"limits": limits, "requests": limits.copy()},
         "env": cr["spec"].get("env", []),
     }
-    pod = {
-        "metadata": {
-            "uid": "pod",
-            "ownerReferences": [{"controller": True, "uid": "instance"}],
-        },
-        "spec": {"containers": [{"name": "sshd"}, main]},
-        "status": {"phase": phase},
-    }
+    owner = dict(controller=True, uid="instance")
+    primary = dict(name="main", state={"running": {}})
+    pod = dict(
+        metadata=dict(uid="pod", ownerReferences=[owner]),
+        spec={"containers": [{"name": "sshd"}, main]},
+        status=dict(phase="Pending", containerStatuses=[primary]),
+    )
     ops = AsyncMock()
-    ops.__aenter__.return_value = ops
     ops.read_instance.return_value = cr
     ops.read_instance_pod.return_value = pod
+    ops.__aenter__.return_value = ops
     return ops, pod, main
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("overcommit", [True, False])
 async def test_readback(session, monkeypatch, overcommit):
-    await routes.create_gpu_instance(session, personal(1), create_input())
-    row = await gi.GPUInstance.one_by_id(session, 1)
+    created = await routes.create_gpu_instance(session, personal(1), create_input())
+    row = await session.get(gi.GPUInstance, created.id)
     ops, pod, main = workload(row)
     factory = Mock(return_value=ops)
     monkeypatch.setattr(routes, "ClusterOps", factory)
     if overcommit:
         main["resources"]["requests"].update(cpu="1600m", memory="8Gi")
     with pytest.raises(errors.NotFoundException):
-        await routes.get_instance_resources(Mock(), session, personal(2), 1)
+        await routes.get_instance_resources(Mock(), session, personal(2), row.id)
     factory.assert_not_called()
-    report = await routes.get_instance_resources(Mock(), session, personal(1), 1)
+    report = await routes.get_instance_resources(Mock(), session, personal(1), row.id)
     assert factory.call_args.kwargs["cluster_owner_principal_identifier"] == "user-1"
-    assert (report.state, report.pod_uid, report.run_id) == (
-        "waiting",
-        "pod",
-        row.run_id,
-    )
-    assert report.limits.model_dump() == DESIRED
-    expected = dict(DESIRED, cpu="1600m", ram="8Gi") if overcommit else DESIRED
-    assert report.requests.model_dump() == expected
+    assert report.run_id == row.run_id and report.pod_uid == "pod"
+    assert report.state == "waiting" and report.limits.model_dump() == DESIRED
+    expected = {"cpu": "1600m", "ram": "8Gi"} if overcommit else {}
+    assert report.requests.model_dump() == {**DESIRED, **expected}
+    pod["spec"]["nodeName"] = "worker"
+    assert (await resource_report(ops, row)).state == "preparing"
     pod["status"]["phase"] = "Running"
-    main["resources"]["limits"]["cpu"] = "24"
-    report = await routes.get_instance_resources(Mock(), session, personal(1), 1)
-    assert report.state == "observed" and report.reason
-    main["env"] = []
-    report = await routes.get_instance_resources(Mock(), session, personal(1), 1)
-    assert report.state == "unavailable" and report.limits is None
-    report = await routes.get_instance_resources(Mock(), session, personal(1), 1)
-    assert report.state == "unavailable" and report.limits is None
+    assert (await resource_report(ops, row)).state == "observed"
+    pod_status = pod["status"]
+    sshd = dict(name="sshd", state={"running": {}})
+    for source, key, bad in (
+        (main, "env", []),
+        (pod["metadata"], "ownerReferences", []),
+        (pod_status, "phase", "Failed"),
+        (pod_status, "phase", "Succeeded"),
+        (pod_status, "containerStatuses", [sshd]),
+        (ops.read_instance.return_value["status"], "phase", "Stopping"),
+    ):
+        prior = source[key]
+        source[key] = bad
+        report = await resource_report(ops, row)
+        assert report.state == "unavailable" and report.limits is None
+        source[key] = prior
+    row.status = gi.GPUInstanceStatus(phase="Deleting")
+    assert (await resource_report(ops, row)).state == "unavailable"

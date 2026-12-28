@@ -19,14 +19,12 @@ from gpustack.schemas.gpu_instances import (
 
 
 def _positive(field: str, value: str, suffix: str = "") -> int:
-    if re.fullmatch(r"[1-9][0-9]{0,9}" + suffix, value):
-        number = int(value.removesuffix(suffix))
-        if number <= (2**33 - 1 if suffix else 2**31 - 1):
-            return number
-    raise InvalidException(
-        message=f"spec.resources.{field} must be a positive integer in range"
-        + (" with a Gi suffix" if suffix else "")
-    )
+    match = re.fullmatch(r"([1-9][0-9]{0,9})" + suffix, value)
+    maximum = 2**33 - 1 if suffix else 2**31 - 1
+    if match and (number := int(match[1])) <= maximum:
+        return number
+    quantity = "a positive integer in Gi" if suffix else "a positive integer"
+    raise InvalidException(message=f"{field} needs {quantity}")
 
 
 def validate_resources(
@@ -34,11 +32,11 @@ def validate_resources(
 ) -> None:
     if resources is None:
         return
+    count = resources.accelerator
     if not pool.acceleratable:
-        if resources.accelerator not in (None, "0"):
+        if count not in (None, "0"):
             raise InvalidException(message="This instance type has no accelerators")
         return
-    count = resources.accelerator
     cards = 1 if count is None else _positive("accelerator", count)
     if (
         resources.accelerator_sliced_memory_percentage
@@ -53,15 +51,13 @@ def validate_resources(
         if value is None:
             continue
         _positive(field, value, suffix)
-        unit = getattr(pool.unit_resources, field, None)
+        unit = getattr(pool.unit_resources, field, None) or "0"
         try:
             bound = parse_quantity(unit) * cards
-            if not bound.is_finite() or bound <= 0:
-                raise ValueError
-        except (ValueError, DecimalException) as exc:
-            raise InvalidException(
-                message=f"Invalid instance type {field} unit"
-            ) from exc
+        except (ValueError, DecimalException):
+            bound = None
+        if bound is None or not bound.is_finite() or bound <= 0:
+            raise InvalidException(message=f"Invalid instance type {field} unit")
         if parse_quantity(value) > bound:
             raise InvalidException(
                 message=f"spec.resources.{field} exceeds type limit ({cards} x {unit})"
@@ -72,14 +68,15 @@ _REJECTED = "Resource request rejected: "
 
 
 def admission_rejection(error: Exception) -> Optional[str]:
-    if not isinstance(error, ApiException) or error.status != 422:
-        return None
-    body = str(error.body or error.reason)
-    if "spec.resources" not in body:
-        return None
-    if "no single eligible node" in body:
-        return _REJECTED + "no single eligible node can fit the cards, CPU and RAM"
-    return _REJECTED + "invalid resources or instance type capacity exceeded"
+    if isinstance(error, ApiException) and error.status == 422:
+        body = str(error.body or error.reason)
+        if "spec.resources" in body:
+            if "no single eligible node" in body:
+                return (
+                    _REJECTED + "no single eligible node can fit the cards, CPU and RAM"
+                )
+            return _REJECTED + "invalid resources or instance type capacity exceeded"
+    return None
 
 
 class ContainerResources(BaseModel):
@@ -136,45 +133,52 @@ async def read_workload(
 
 
 def pod_report(instance: GPUInstance, cr: dict, pod: Optional[dict]) -> ResourceReport:
-    if cr["spec"].get("stop") or (pod and pod["metadata"].get("deletionTimestamp")):
-        return ResourceReport(state="unavailable")
     phase = (cr.get("status") or {}).get("phase")
+    if cr["spec"].get("stop") or phase in ("Stopping", "Stopped", "Deleting"):
+        return ResourceReport(state="unavailable")
     if not pod:
         return ResourceReport(
             state="waiting" if phase in ("Scheduling", "Pending") else "preparing"
         )
+    status = pod["status"]
+    phase = status["phase"]
+    if phase not in ("Pending", "Running") or pod["metadata"].get("deletionTimestamp"):
+        return ResourceReport(state="unavailable")
+    if phase == "Running":
+        states = {c["name"]: c["state"] for c in status.get("containerStatuses", [])}
+        if (states.get("main") or {}).get("running") is None:
+            return ResourceReport(state="unavailable")
     main = next(c for c in pod["spec"]["containers"] if c["name"] == "main")
     resources = main["resources"]
     (device,) = _EXCLUSIVE.intersection(resources["limits"])
-
-    def values(data: dict) -> ContainerResources:
-        return ContainerResources(
-            accelerator=data[device], cpu=data["cpu"], ram=data["memory"]
-        )
-
-    limits = values(resources["limits"])
-    requested = instance.spec.resources or GPUInstanceResources()
-    mismatch = any(
-        parse_quantity(value) != parse_quantity(getattr(limits, field))
-        for field, value in requested.model_dump(exclude_none=True).items()
-        if field in ("cpu", "ram", "accelerator")
+    requests, limits = [
+        ContainerResources(accelerator=v[device], cpu=v["cpu"], ram=v["memory"])
+        for v in (resources["requests"], resources["limits"])
+    ]
+    requested = instance.spec.resources
+    mismatch = requested is not None and any(
+        (value := getattr(requested, field)) is not None
+        and parse_quantity(value) != parse_quantity(getattr(limits, field))
+        for field in ("accelerator", "cpu", "ram")
     )
-    state = "observed"
-    reason = None
-    if pod["status"]["phase"] == "Pending":
-        queued = phase in ("Scheduling", "Pending") or not pod["spec"].get("nodeName")
-        state = "waiting" if queued else "preparing"
-        reason = "Waiting for scheduling on one node" if queued else None
+    state = "preparing" if pod["spec"].get("nodeName") else "waiting"
+    if phase == "Running":
+        state = "observed"
+    reason = "Waiting for scheduling on one node" if state == "waiting" else None
+    if mismatch:
+        reason = "Pod limits differ from the request"
     return ResourceReport(
         state=state,
-        requests=values(resources["requests"]),
+        requests=requests,
         limits=limits,
         podUid=pod["metadata"]["uid"],
-        reason="Pod limits differ from the request" if mismatch else reason,
+        reason=reason,
     )
 
 
 async def resource_report(ops: ClusterOps, instance: GPUInstance) -> ResourceReport:
+    if instance.is_stopping() or instance.is_deleting() or instance.deleted_at:
+        return ResourceReport(state="unavailable")
     if instance.is_stopped():
         reason = instance.status.phase_message or ""
         if reason.startswith(_REJECTED):
