@@ -792,16 +792,9 @@ class GPUInstanceController:
                     try:
                         await enforce(session, None, fresh, ops=ops)
                     except HTTPException as exc:
-                        # A previous dispatch can be running even after approval expires.
+                        # Approval revocation cannot obscure an already dispatched run.
                         read = await ops.read_instance(fresh.name)
-                        if (
-                            read is not None
-                            and worker_identity.matches(fresh, read)
-                            and not read.get("spec", {}).get("stop")
-                            and fresh.merge_from_kuberes(read).phase
-                            not in (None, self.PHASE_STOPPED)
-                        ):
-                            await self._db_update_instance_status(session, fresh, read)
+                        if await self._observe_dispatched_launch(session, fresh, read):
                             return
                         await self._write_phase_message(session, fresh, exc.message)
                         self._requeue_after(fresh, self._transitioning_interval)
@@ -891,6 +884,22 @@ class GPUInstanceController:
         # ``is_creating``) and keeps observing until the CR appears.
         await self._reconcile_observe(session, fresh, ops)
 
+    async def _observe_dispatched_launch(
+        self, session: AsyncSession, fresh: GPUInstance, read: Optional[dict]
+    ) -> bool:
+        """Once a worker has this run ID, never replay its start over a stop."""
+        if read is None or not worker_identity.matches(fresh, read):
+            return False
+        phase = fresh.merge_from_kuberes(read).phase
+        if phase is None or (
+            phase == self.PHASE_STOPPED and not read.get("spec", {}).get("stop")
+        ):
+            # The worker has accepted the start but still reports the previous state.
+            self._requeue_after(fresh, self._transitioning_interval)
+        else:
+            await self._db_update_instance_status(session, fresh, read)
+        return True
+
     async def _reconcile_starting(
         self,
         session: AsyncSession,
@@ -898,13 +907,11 @@ class GPUInstanceController:
         ops: ClusterOps,
         principal_identifier: str,
     ):
-        """Clear ``spec.stop`` (rebuild if the CR is gone), then observe.
+        """Resume a stopped source, or rebuild if the CR is gone.
 
-        ``stop`` keeps the CR alive (worker reports Stopped), so /start must
-        patch ``spec.stop`` off; without it the observe below would merge the
-        worker's Stopped back and revert the row. The full row spec is
-        re-applied in the same patch so any config edit made while Stopped takes
-        effect on resume.
+        A retained worker with the requested run ID has already accepted this
+        launch. Observe it even if the operator has since asked it to stop.
+        Only a previous stopped launch needs its edited spec and new run ID.
         """
         read = await ops.read_instance(fresh.name)
         run = fresh.run_id
@@ -931,14 +938,17 @@ class GPUInstanceController:
                 return
             self._requeue_after(fresh, self._transitioning_interval)
             return
+        if worker_identity.retained(fresh):
+            if await self._observe_dispatched_launch(session, fresh, read):
+                return
+            if (
+                not read.get("spec", {}).get("stop")
+                or fresh.merge_from_kuberes(read).phase != self.PHASE_STOPPED
+            ):
+                await self._identity_hold(session, fresh)
+                return
         if not worker_identity.matches(fresh, read, stopped_source=True):
             await self._identity_hold(session, fresh)
-            return
-        if worker_identity.retained(fresh) and not read.get("spec", {}).get("stop"):
-            if fresh.merge_from_kuberes(read).phase != self.PHASE_STOPPED:
-                await self._db_update_instance_status(session, fresh, read)
-            else:
-                self._requeue_after(fresh, self._transitioning_interval)
             return
         try:
             await ops.start_instance(
@@ -1412,7 +1422,9 @@ class GPUInstanceController:
         which both stops metering and leaves it restartable.
         """
         read = await ops.read_instance(fresh.name)
-        if read is not None and not worker_identity.matches(fresh, read):
+        if read is not None and not worker_identity.matches(
+            fresh, read, observing=True
+        ):
             await self._identity_hold(session, fresh)
             return
         if read is None:

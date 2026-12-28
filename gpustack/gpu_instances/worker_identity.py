@@ -7,7 +7,9 @@ def retained(row: GPUInstance) -> bool:
     return bool(row.system_disk_origin or row.persistent_volume_id)
 
 
-def matches(row: GPUInstance, obj: dict, *, stopped_source=False) -> bool:
+def matches(
+    row: GPUInstance, obj: dict, *, stopped_source=False, observing=False
+) -> bool:
     """A stopped source may predate run identity or a stopped-only image edit."""
     metadata = obj.get("metadata") or {}
     label = (metadata.get("labels") or {}).get(KUBERES_INSTANCE_ID_LABEL)
@@ -50,15 +52,15 @@ def matches(row: GPUInstance, obj: dict, *, stopped_source=False) -> bool:
     if not stopped or row.system_disk_origin:
         if spec.get("image") != row.spec.image:
             return False
-    # Upgrades backfill IDs on the server. Allow the first stop of an
-    # exact pre-upgrade worker object, never its adoption on create.
-    if (
-        stopped_source
-        and (stopped or row.is_stopping() or row.is_deleting())
-        and not actual
-        and not row.system_disk_origin
-    ):
-        return True
+    # Upgrades backfill IDs only on the server. Read-only observation of a
+    # known workload still requires the exact image, label, name and mount.
+    if not actual and not row.system_disk_origin:
+        if observing and not row.is_creating():
+            return True
+        return stopped_source and (stopped or row.is_stopping() or row.is_deleting())
     if stopped:
+        run = actual.get("GPUSTACK_RUN_ID")
+        if row.is_starting() and (not run or run == row.run_id):
+            return False
         expected.pop("GPUSTACK_RUN_ID")
     return all(actual.get(k) == v for k, v in expected.items())

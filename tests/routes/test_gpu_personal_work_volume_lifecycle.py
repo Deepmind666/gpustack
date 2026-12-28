@@ -736,3 +736,86 @@ async def test_cancel_withdrawn_launch_and_reject_foreign_worker_run(platform):
     await call(a, "PUT", url + "/stop", 202, json={"runId": new["runId"]})
     await ctl._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_operator_stop_after_dispatch_is_not_replayed(platform, revoke):
+    ((a, alice), _), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+    key = (f"gpustack-user-{alice}", "instances", "train")
+    await ctl._reconcile_instance(inst["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    launch = await call(a, "PUT", url + "/start", 202)
+    await ctl._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Starting"
+    assert {"name": "GPUSTACK_RUN_ID", "value": launch["runId"]} in rows[key]["spec"][
+        "env"
+    ]
+    # The operator can stop this exact launch before the server observes Ready.
+    rows[key]["spec"]["stop"] = True
+    rows[key]["status"]["phase"] = "Stopped"
+    stopped = deepcopy(rows[key])
+    if revoke:
+        directory = workspaces.configured().directory
+        (directory / f"7-{alice}-{proof.volume_id}.json").unlink()
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    assert rows[key] == stopped
+    result = await call(a, "GET", url)
+    assert result["status"]["phase"] == "Stopped"
+    assert result["runId"] == launch["runId"]
+
+
+@pytest.mark.asyncio
+async def test_observe_legacy_worker_stop_only_for_existing_instance(platform):
+    ((a, alice), _), rows, _ = platform
+    await prepare(a, alice, rows)
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+    key = (f"gpustack-user-{alice}", "instances", "train")
+    await ctl._reconcile_instance(inst["id"], {})
+    worker = rows[key]
+    worker["spec"].pop("env")
+    worker["spec"]["stop"] = True
+    worker["status"]["phase"] = "Stopped"
+    original = deepcopy(worker)
+    for change in ({"name": "other"}, {"labels": {}}):
+        worker["metadata"] = {**original["metadata"], **change}
+        await ctl._reconcile_instance(inst["id"], {})
+        assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    worker["metadata"] = original["metadata"]
+    for change in (
+        {"image": "registry.example/wrong:1"},
+        {"volume": {"persistent": {"name": "wrong"}}},
+        {"volumeMount": "/other"},
+        {"env": [{"name": "GPUSTACK_RUN_ID", "value": uuid4().hex}]},
+    ):
+        worker["spec"] = {**original["spec"], **change}
+        await ctl._reconcile_instance(inst["id"], {})
+        assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    rows[key] = deepcopy(original)
+    await ctl._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    assert rows[key] == original
+    # Even a matching label cannot authorize adopting a legacy object on create.
+    other = await call(a, "POST", INSTANCES, json={**CREATE, "name": "new"})
+    original["metadata"]["name"] = "new"
+    original["metadata"]["labels"]["gpustack.ai/instance-id"] = str(other["id"])
+    original["spec"]["stop"] = False
+    original["status"]["phase"] = "Ready"
+    new_key = (key[0], "instances", "new")
+    rows[new_key] = deepcopy(original)
+    await ctl._reconcile_instance(other["id"], {})
+    assert rows[new_key] == original
+    assert (await call(a, "GET", f"{INSTANCES}/{other['id']}"))["status"][
+        "phase"
+    ] == "CreateFailed"
