@@ -1,12 +1,15 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
+import jwt
 import pytest
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 
 from gpustack.api.auth import SESSION_COOKIE_NAME
+from gpustack.api.middlewares import RefreshTokenMiddleware
 from gpustack.api.exceptions import register_handlers
 from gpustack.routes.routes import api_router
 from gpustack.schemas.cluster_access import ClusterAccess
@@ -53,11 +56,13 @@ async def test_workbench_checks_authenticated_actor_before_writing(monkeypatch):
     app = FastAPI()
     app.state.server_config = SimpleNamespace(external_auth_type=None)
     app.state.jwt_manager = JWTManager(generate_secret_key())
+    app.add_middleware(RefreshTokenMiddleware)
     register_handlers(app)
     app.include_router(api_router)
     header = "X-GPUStack-Expected-Actor"
 
     def as_user(client, username):
+        client.cookies.clear()
         client.cookies.set(
             SESSION_COOKIE_NAME, app.state.jwt_manager.create_jwt_token(username)
         )
@@ -152,6 +157,7 @@ async def test_workbench_checks_authenticated_actor_before_writing(monkeypatch):
                     )
             await _check_mutations(client, header, expected, as_user)
             await _check_logout(client, header, expected, as_user)
+            await _check_account_restoration(client, app.state.jwt_manager, as_user)
     finally:
         await cache.cache.clear()
         await engine.dispose()
@@ -203,3 +209,48 @@ async def _check_logout(client, header, expected, as_user):
     assert accepted.status_code == 200 and "set-cookie" in accepted.headers
     client.cookies.set(SESSION_COOKIE_NAME, cookie)
     assert (await client.get("/v2/users/me")).status_code == 401
+
+
+async def _check_account_restoration(client, manager, as_user):
+    async def profile(token):
+        client.cookies.clear()
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+        return await client.get("/v2/users/me")
+
+    # Sliding a pre-upgrade cookie must not give it a new login time.
+    legacy = jwt.encode(
+        {"sub": "student-a", "exp": datetime.now(timezone.utc) + timedelta(minutes=1)},
+        manager.secret_key,
+        algorithm=manager.algorithm,
+    )
+    initial = await profile(legacy)
+    assert initial.status_code == 200
+    legacy_renewal = initial.cookies[SESSION_COOKIE_NAME]
+    for method, endpoint, extra in (
+        ("PATCH", "/v2/users/1/activation", {}),
+        ("PUT", "/v2/users/1", {"username": "student-a"}),
+    ):
+        active = manager.create_jwt_token("student-a", timedelta(minutes=1))
+        peer = manager.create_jwt_token("student-b")
+        response = await profile(active)
+        assert response.status_code == 200
+        renewed = response.cookies[SESSION_COOKIE_NAME]
+        as_user(client, "administrator")
+        disabled = await client.request(
+            method, endpoint, json={**extra, "is_active": False}
+        )
+        assert disabled.status_code == 200
+        assert (await profile(active)).status_code == 401
+        assert (await profile(peer)).status_code == 200
+        as_user(client, "administrator")
+        enabled = await client.request(
+            method, endpoint, json={**extra, "is_active": True}
+        )
+        assert enabled.status_code == 200
+        assert (await profile(active)).status_code == 401
+        assert (await profile(renewed)).status_code == 401
+        assert (await profile(peer)).status_code == 200
+        assert (await profile(manager.create_jwt_token("student-a"))).status_code == 200
+
+    assert (await profile(legacy)).status_code == 401
+    assert (await profile(legacy_renewal)).status_code == 401
