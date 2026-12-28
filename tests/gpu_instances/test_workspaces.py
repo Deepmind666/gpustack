@@ -81,7 +81,10 @@ async def workspace(tmp_path, monkeypatch):
         session.add(storage)
         await session.commit()
         await session.refresh(storage)
-        actual = {"spec": ws.spec_persistent_volume_type(storage, "user-1")}
+        actual = {
+            "metadata": {"name": "gpustack.user-1.nfs"},
+            "spec": ws.spec_persistent_volume_type(storage, "user-1"),
+        }
         ops.create_persistent_volume_type.return_value = actual
         ops.read_persistent_volume_type.return_value = actual
         ops.read_persistent_volume.return_value = dict(
@@ -118,6 +121,21 @@ async def test_allocation_retries_same_volume_after_lost_response(workspace):
         ops.create_persistent_volume.await_args.kwargs["spec"]["accessMode"]
         == "ReadWriteMany"
     )
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_create_storage_for_a_changed_type(workspace):
+    s, policy, ops = workspace
+    ops.create_persistent_volume_type.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await ws.provision(s, 1, policy, 80)
+    storage = await s.get(ws.Storage, policy.type_id)
+    storage.name = "new-type"
+    await s.commit()
+    await ws.provision(s, 1, policy, 80)
+    assert ops.create_persistent_volume_type.await_count == 1
+    ops.create_persistent_volume.assert_not_called()
+    assert (await s.exec(select(ws.Volume))).one().status.phase == "Pending"
 
 
 @pytest.mark.asyncio

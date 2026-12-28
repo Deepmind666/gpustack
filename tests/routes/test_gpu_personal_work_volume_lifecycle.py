@@ -1,0 +1,424 @@
+"""Real SQL, cookie authentication and management routes with an in-memory worker."""
+
+from contextlib import AsyncExitStack
+from copy import deepcopy
+from secrets import token_urlsafe
+from time import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from aiocache import SimpleMemoryCache
+from fastapi import FastAPI
+from kubernetes_asyncio.client.exceptions import ApiException
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from gpustack.api.exceptions import register_handlers
+from gpustack.config.config import get_global_config
+from gpustack.gpu_instances import cluster_apis, workspaces
+from gpustack.gpu_instances.controllers import GPUInstanceController
+from gpustack.gpu_instances.workspace_gate import Evidence
+from gpustack.routes.routes import api_router
+from gpustack.schemas import principals
+from gpustack.schemas.cluster_access import ClusterAccess
+from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
+from gpustack.schemas.gpu_instances import GPUInstance
+from gpustack.schemas.principals import Principal, PrincipalMembership, PrincipalType
+from gpustack.schemas.request_priority_classes import RequestPriorityClass
+from gpustack.schemas.revoked_sessions import RevokedSession
+from gpustack.schemas.user_passwords import UserPassword
+from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.security import JWTManager
+from gpustack.server import cache, db
+from gpustack.server.passwords import set_password
+
+READY = "/v2/personal-work-volumes/7/readiness"
+VOLUMES = "/v2/gpu-instance-persistent-volumes"
+INSTANCES = "/v2/gpu-instances"
+CLAIMS = "instancepersistentvolumes"
+TYPES = "instancepersistentvolumetypes"
+CREATE = {
+    "clusterId": 7,
+    "name": "train",
+    "spec": {
+        "type": "cpu",
+        "image": "registry.example/test:1",
+        "resources": {"cpu": "1", "ram": "2Gi", "localStorage": "2Gi"},
+    },
+}
+
+
+class WorkerObjects:
+    """Implement the CustomObjectsApi calls below the real ClusterOps client."""
+
+    def __init__(self):
+        self.rows = {}
+        self.namespaces = {}
+
+    async def read_namespace(self, name):
+        if name not in self.namespaces:
+            raise ApiException(status=404)
+        return self.namespaces[name]
+
+    async def create_namespace(self, body):
+        self.namespaces[body.metadata.name] = body
+
+    @staticmethod
+    def key(group, version, plural, name, namespace=None, **kwargs):
+        assert (group, version) == ("worker.gpustack.ai", "v1")
+        assert bool(namespace) == (plural != TYPES)
+        return namespace, plural, name
+
+    async def get_namespaced_custom_object(self, **kwargs):
+        key = self.key(**kwargs)
+        if key not in self.rows:
+            raise ApiException(status=404)
+        return deepcopy(self.rows[key])
+
+    get_cluster_custom_object = get_namespaced_custom_object
+
+    async def create_namespaced_custom_object(self, body, **kwargs):
+        row = deepcopy(body)
+        meta = row["metadata"]
+        key = self.key(name=meta["name"], **kwargs)
+        assert meta.get("namespace") == key[0]
+        assert not key[0] or key[0] in self.namespaces
+        if key in self.rows:
+            raise ApiException(status=409)
+        meta["uid"] = str(uuid4())
+        if key[1] == CLAIMS:
+            assert row["spec"]["accessMode"] == "ReadWriteMany"
+            row["status"] = {
+                "phase": "Available",
+                "volume": {"name": "pvc-" + meta["uid"]},
+            }
+        elif key[1] == "instances":
+            row["status"] = {"phase": "Ready"}
+        self.rows[key] = row
+        return deepcopy(row)
+
+    create_cluster_custom_object = create_namespaced_custom_object
+
+    async def patch_namespaced_custom_object(self, body, **kwargs):
+        row = await self.get_namespaced_custom_object(**kwargs)
+        row["spec"].update(body["spec"])
+        if kwargs["plural"] == "instances":
+            row["status"]["phase"] = "Stopped" if row["spec"]["stop"] else "Ready"
+        self.rows[self.key(**kwargs)] = row
+        return deepcopy(row)
+
+    async def delete_namespaced_custom_object(self, **kwargs):
+        await self.get_namespaced_custom_object(**kwargs)
+        return self.rows.pop(self.key(**kwargs))
+
+
+async def seed(password):
+    async with db.engine.begin() as conn:
+        for model in (
+            Principal,
+            PrincipalMembership,
+            UserPassword,
+            RequestPriorityClass,
+            RevokedSession,
+            workspaces.Cluster,
+            ClusterAccess,
+            Worker,
+            workspaces.Storage,
+            workspaces.Volume,
+            workspaces.Binding,
+            GPUInstanceType,
+            GPUInstance,
+        ):
+            await conn.run_sync(model.__table__.create)
+    async with db.async_session() as session:
+        session.add_all(
+            [
+                Principal(id=1, name="default", kind=PrincipalType.ORG),
+                Principal(
+                    id=2,
+                    name=principals.AUTHENTICATED_PRINCIPAL_NAME,
+                    kind=PrincipalType.GROUP,
+                ),
+                Principal(id=3, name="workspace-admin", is_admin=True),
+                RequestPriorityClass(id=1, name="baseline", value=0, is_default=True),
+                workspaces.Cluster(
+                    id=7,
+                    name="gpu",
+                    owner_principal_id=1,
+                    k8s_options={"gpuInstanceOptions": {}},
+                ),
+                ClusterAccess(cluster_id=7, principal_id=2),
+                Worker(
+                    name="one",
+                    hostname="one",
+                    ip="127.0.0.1",
+                    ifname="test",
+                    port=80,
+                    worker_uuid="worker-one",
+                    cluster_id=7,
+                    state=WorkerStateEnum.READY,
+                ),
+                workspaces.Storage(
+                    id=4,
+                    owner_principal_id=1,
+                    name="cephfs-nfs",
+                    spec={"nfs": {"server": "storage.example", "share": "/users"}},
+                ),
+                GPUInstanceType(
+                    cluster_id=7,
+                    name="cpu",
+                    spec=GPUInstanceTypeSpec(),
+                    snapshot="test",
+                ),
+            ]
+        )
+        await session.flush()
+        await set_password(session, 3, password)
+
+
+async def call(client, method, url, status=200, **kwargs):
+    res = await client.request(method, url, **kwargs)
+    assert res.status_code == status, (method, url, res.text[:400])
+    return res.json() if res.content else None
+
+
+@pytest_asyncio.fixture
+async def platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID_INITIALIZED", False)
+    monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID", 0)
+    monkeypatch.setattr(cache, "cache", SimpleMemoryCache())
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_CLUSTER_ID", "7")
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_TYPE_ID", "4")
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR", str(tmp_path))
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_LIMIT_BYTES", "8388608")
+    objects = WorkerObjects()
+    monkeypatch.setattr(
+        cluster_apis, "get_k8s_client", lambda **kw: SimpleNamespace(close=AsyncMock())
+    )
+    monkeypatch.setattr(cluster_apis.ClusterOps, "_crd", lambda self: objects)
+    monkeypatch.setattr(cluster_apis.client, "CoreV1Api", lambda _: objects)
+    app = FastAPI()
+    app.state.server_config = get_global_config()
+    app.state.jwt_manager = JWTManager(secret_key=token_urlsafe())
+    register_handlers(app)
+    app.include_router(api_router)
+    async with AsyncExitStack() as stack:
+        engine = create_async_engine("sqlite+aiosqlite://")
+        stack.push_async_callback(engine.dispose)
+        monkeypatch.setattr(db, "engine", engine)
+        pwd = token_urlsafe()
+        await seed(pwd)
+
+        async def login(username, password):
+            client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="https://test.example"
+                )
+            )
+            await call(
+                client,
+                "POST",
+                "/auth/login",
+                data={"username": username, "password": password},
+            )
+            return client
+
+        admin = await login("workspace-admin", pwd)
+        students = []
+        for name in ("workspace-alice", "workspace-bob"):
+            password = token_urlsafe() + "1!aB"
+            account = await call(
+                admin,
+                "POST",
+                "/v2/users",
+                json={"username": name, "password": password},
+            )
+            client = await login(name, password)
+            assert (await call(client, "GET", READY))["reason"] == "pending"
+            students.append((client, account["id"]))
+        yield students, objects.rows, admin
+
+
+async def prepare(client, owner, rows):
+    policy = workspaces.configured()
+    async with db.async_session() as session:
+        await workspaces.provision(session, owner, policy, 80)
+    status = await call(client, "GET", READY)
+    assert not status["ready"] and status["reason"] == "quota_unknown", status
+    await call(client, "POST", INSTANCES, 409, json=CREATE)
+    vid = status["binding"]["volume_id"]
+    vol = await call(client, "GET", f"{VOLUMES}/{vid}")
+    assert vol["owner_principal_id"] == owner
+    ns, name = f"gpustack-user-{owner}", vol["name"]
+    assert name == f"kb310-c7-u{owner}"
+    claim = rows[ns, CLAIMS, name]
+    storage_type = f"gpustack.user-{owner}.cephfs-nfs"
+    assert claim["spec"]["type"] == storage_type
+    nfs = rows[None, TYPES, storage_type]["spec"]["nfs"]
+    assert nfs["subDirectory"] == f"user-{owner}/" + "${pvc.metadata.name}"
+    proof = Evidence(
+        cluster_id=7,
+        owner_principal_id=owner,
+        volume_id=vid,
+        volume_type_id=4,
+        volume_name=name,
+        pvc_uid=claim["metadata"]["uid"],
+        limit_bytes=8388608,
+        shared_write=True,
+        verified_at=int(time()),
+    )
+    path = policy.directory / f"7-{owner}-{vid}.json"
+    path.touch(mode=0o640)
+    path.write_text(proof.model_dump_json())
+    assert await call(client, "GET", READY) == {
+        "cluster_id": 7,
+        "enabled": True,
+        "mount_path": "/workspace",
+        "binding": {
+            "cluster_id": 7,
+            "state": "bound",
+            "error_code": None,
+            "volume_id": vid,
+        },
+        "quota_status": "verified",
+        "limit_bytes": proof.limit_bytes,
+        "ready": True,
+        "reason": None,
+    }
+    return proof
+
+
+@pytest.mark.asyncio
+async def test_personal_workspace_lifecycle(platform):
+    ((a, alice), (b, bob)), rows, admin = platform
+    wa, wb = await prepare(a, alice, rows), await prepare(b, bob, rows)
+    assert wa.volume_id != wb.volume_id
+    controller = GPUInstanceController(get_global_config())
+    controller._requeue_after = lambda *args: None
+    ids = []
+    for client, proof in [(a, wa), (b, wb)]:
+        body = deepcopy(CREATE)
+        if client is b:
+            body["spec"]["volumeMount"] = "/workspace"
+        inst = await call(client, "POST", INSTANCES, json=body)
+        ids.append(inst["id"])
+        assert inst["owner_principal_id"] == proof.owner_principal_id
+        ref = inst["spec"]["volume"]["persistent"]["name"]
+        assert ref == proof.volume_name and inst["spec"]["volumeMount"] == "/workspace"
+        await controller._reconcile_instance(inst["id"], {})
+        data = await call(client, "GET", f"{INSTANCES}/{inst['id']}")
+        assert data["status"]["phase"] == "Ready", data
+        assert data["clusterId"] == 7
+        assert (
+            data["status"]["namespace"] == f"gpustack-user-{proof.owner_principal_id}"
+        )
+        worker = rows[data["status"]["namespace"], "instances", "train"]
+        assert worker["spec"]["volume"]["persistent"]["name"] == proof.volume_name
+        assert worker["spec"]["volumeMount"] == "/workspace"
+
+    instance = f"{INSTANCES}/{ids[0]}"
+    volume = f"{VOLUMES}/{wa.volume_id}"
+    before = await call(a, "GET", instance)
+    assert [v["id"] for v in (await call(b, "GET", VOLUMES))["items"]] == [wb.volume_id]
+    for url in [instance, volume]:
+        await call(b, "GET", url, 404)
+        await call(b, "DELETE", url, 403)
+    await call(b, "PUT", instance + "/stop", 403)
+    await call(a, "DELETE", volume, 409)
+    await call(
+        a, "POST", VOLUMES, 409, json={"name": "second", "spec": {"type": "cephfs-nfs"}}
+    )
+    await call(b, "POST", INSTANCES, 422, json={**CREATE, "owner_principal_id": alice})
+    for override in (
+        {"volumeMount": "/tmp"},
+        {"volume": {"persistent": {"name": wb.volume_name}}},
+        {"volume": {"persistent": {"name": wa.volume_name}}},
+    ):
+        await call(
+            a,
+            "POST",
+            INSTANCES,
+            422,
+            json={**CREATE, "name": "second", "spec": {**CREATE["spec"], **override}},
+        )
+
+    async def settle():
+        for _ in range(2):
+            await controller._reconcile_instance(ids[0], {})
+
+    await call(a, "PUT", instance + "/stop", 202)
+    await settle()
+    assert (await call(a, "GET", instance))["status"]["phase"] == "Stopped"
+    await call(b, "PUT", instance + "/start", 403)
+    edited = deepcopy(before["spec"])
+    edited["volume"]["persistent"]["name"] = wb.volume_name
+    await call(a, "PUT", instance, 422, json={"spec": edited})
+    ns = f"gpustack-user-{alice}"
+    metadata = rows[ns, CLAIMS, wa.volume_name]["metadata"]
+    metadata["uid"] = str(uuid4())
+    await call(a, "PUT", instance + "/start", 409)
+    metadata["uid"] = wa.pvc_uid
+    await call(a, "PUT", instance + "/start", 202)
+    # Replacement between server acceptance and worker dispatch must block resume.
+    metadata["uid"] = str(uuid4())
+    await controller._reconcile_instance(ids[0], {})
+    assert rows[ns, "instances", "train"]["spec"]["stop"] is True
+    metadata["uid"] = wa.pvc_uid
+    await settle()
+    resumed = await call(a, "GET", instance)
+    assert resumed["status"]["phase"] == "Ready", resumed
+    assert resumed["environmentId"] == before["environmentId"]
+    assert resumed["runId"] != before["runId"]
+    await call(a, "DELETE", instance, 202)
+    await settle()
+    await call(a, "GET", instance, 404)
+    assert (ns, "instances", "train") not in rows
+    assert rows[ns, CLAIMS, wa.volume_name]["metadata"]["uid"] == wa.pvc_uid
+    await call(a, "DELETE", volume, 409)
+    replacement = await call(a, "POST", INSTANCES, json=CREATE)
+    assert replacement["environmentId"] != before["environmentId"]
+    assert replacement["spec"]["volume"] == before["spec"]["volume"]
+    assert (await call(b, "GET", f"{INSTANCES}/{ids[1]}"))["status"]["phase"] == "Ready"
+    for active in (False, True):
+        await call(
+            admin, "PATCH", f"/v2/users/{alice}/activation", json={"is_active": active}
+        )
+        state = await call(a, "GET", READY, 200 if active else 403)
+        if active:
+            assert state["ready"] and state["binding"]["volume_id"] == wa.volume_id
+
+
+@pytest.mark.asyncio
+async def test_claim_identity_must_match_worker_and_evidence(platform):
+    ((a, alice), (_, bob)), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    claim = rows[f"gpustack-user-{alice}", CLAIMS, proof.volume_name]
+    storage = rows[None, TYPES, claim["spec"]["type"]]
+    storage["metadata"]["namespace"] = ""
+    other = f"gpustack.user-{bob}.cephfs-nfs"
+    for obj, key, changed, reason in (
+        (claim["metadata"], "name", "wrong", "storage_mismatch"),
+        (claim["metadata"], "namespace", f"gpustack-user-{bob}", "storage_mismatch"),
+        (claim["metadata"], "uid", str(uuid4()), "quota_unknown"),
+        (claim["spec"], "type", other, "storage_mismatch"),
+        (claim["spec"], "accessMode", "ReadWriteOnce", "shared_write_unavailable"),
+        (claim["status"], "phase", "Pending", "storage_mismatch"),
+        (
+            storage["spec"]["nfs"],
+            "subDirectory",
+            "default/${pvc.metadata.name}",
+            "storage_mismatch",
+        ),
+        (storage["metadata"], "name", other, "storage_mismatch"),
+        (storage["metadata"], "namespace", f"gpustack-user-{bob}", "storage_mismatch"),
+    ):
+        original = obj[key]
+        obj[key] = changed
+        state = await call(a, "GET", READY)
+        assert not state["ready"] and state["reason"] == reason, (key, state)
+        await call(a, "POST", INSTANCES, 409, json=CREATE)
+        obj[key] = original
+    assert (await call(a, "GET", READY))["ready"]

@@ -148,6 +148,8 @@ async def storage_for(session, policy):
 
 async def inspect_claim(ops, pv, storage, create=False):
     """Read through the worker API. Only a new pending job may create a claim."""
+    if pv.spec.type_ != storage.name or pv.persistent_volume_type_id != storage.id:
+        return None
     owner = f"user-{pv.owner_principal_id}"
     name = get_persistent_volume_type_name(storage.name, owner)
     spec = spec_persistent_volume_type(storage, owner)
@@ -155,11 +157,13 @@ async def inspect_claim(ops, pv, storage, create=False):
         actual = await ops.create_persistent_volume_type(name=name, spec=spec)
     else:
         actual = await ops.read_persistent_volume_type(name)
+    # Worker exposes a cluster-scoped StorageClass and a namespaced PVC.
+    type_meta = (actual or {}).get("metadata", {})
     nfs = (actual or {}).get("spec", {}).get("nfs") or {}
     if (
-        pv.spec.type_ != storage.name
-        or pv.persistent_volume_type_id != storage.id
-        or (actual or {}).get("metadata", {}).get("deletionTimestamp")
+        type_meta.get("name") != name
+        or type_meta.get("namespace")
+        or type_meta.get("deletionTimestamp")
         or any(
             nfs.get(k) != spec["nfs"].get(k)
             for k in ("server", "share", "subDirectory")

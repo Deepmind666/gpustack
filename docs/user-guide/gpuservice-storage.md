@@ -75,6 +75,11 @@ existing volumes require operator investigation.
 `GET /v2/personal-work-volumes/{cluster_id}/readiness` requires a personal
 session and cluster access. A managed workspace needs an available worker
 claim and a successful storage-side quota and multi-node write check.
+The worker must report a cluster-scoped storage type named
+`gpustack.user-<owner_principal_id>.<type_name>` and a matching
+`ReadWriteMany` claim in `gpustack-user-<owner_principal_id>`. Take
+`pvc_uid` from the claim's `metadata.uid`. The NFS subdirectory ends in
+`user-<owner_principal_id>/${pvc.metadata.name}`.
 After these checks, atomically install
 `<cluster_id>-<owner_principal_id>-<volume_id>.json` in the evidence directory.
 Include the six choice fields above and three additional fields. Set

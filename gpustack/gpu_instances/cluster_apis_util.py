@@ -22,9 +22,9 @@ def _hoist_meta(spec: dict, owner) -> dict:
     ``spec``. Each CRD-bound dict_* function calls this so the on-wire
     payload matches the Go shape.
     """
-    if getattr(owner, "display_name") is not None:
+    if owner.display_name is not None:
         spec["displayName"] = owner.display_name
-    if getattr(owner, "description") is not None:
+    if owner.description is not None:
         spec["description"] = owner.description
     return spec
 
@@ -54,8 +54,7 @@ def spec_persistent_volume_type(
 
     ``displayName`` / ``description`` are hoisted from the row, and for
     NFS-based specs ``subDirectory`` is always suffixed with
-    ``${pvc.metadata.namespace}/${pvc.metadata.name}`` so each PVC mounts
-    an isolated path.
+    ``<principal_name>/${pvc.metadata.name}`` so each PVC mounts an isolated path.
     """
     spec = pvt.spec.model_dump(by_alias=True, exclude_none=True)
     _hoist_meta(spec, pvt)
