@@ -5,13 +5,16 @@ from typing import Callable, Literal, Optional, Tuple
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.envs import GPU_INSTANCE_IDLE_WARNING_MINUTES
 from gpustack.gpu_instances.activity import (
     MAX_GAP,
     Access,
     Activity,
     Compute,
+    Identity,
     OperatorMetrics,
     Run,
     current_run,
@@ -25,6 +28,16 @@ Workload = Literal["workspace", "service", "temporary"]
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class IdleWarning(BaseModel):
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", alias_generator=to_camel, populate_by_name=True
+    )
+    id: Identity
+    created_at: AwareDatetime
+    delivery: Literal["pending", "failed", "delivered"] = "pending"
+    read_at: Optional[AwareDatetime] = None
 
 
 class Review(BaseModel):
@@ -41,6 +54,16 @@ class Review(BaseModel):
     expected_at: Optional[AwareDatetime]
     reason: str
     missing: Tuple[str, ...]
+    warning: Optional[IdleWarning] = None
+    continued_id: Optional[Identity] = None
+
+    def accepts(self, warning_id: str, now: datetime) -> bool:
+        return (
+            self.warning is not None
+            and self.warning.id == warning_id
+            and self.expected_at is not None
+            and self.fresh(now)
+        )
 
     def fresh(self, now: datetime) -> bool:
         return (
@@ -120,6 +143,7 @@ def review_idle(
         expected_at=expected,
         reason=reason,
         missing=activity.missing,
+        continued_id=previous.continued_id if previous else None,
     )
 
 
@@ -143,12 +167,73 @@ async def get_record(
     )
 
 
+def current_review(
+    row: GPUInstance, record: Optional[GPUInstanceIdleRecord]
+) -> Optional[Review]:
+    if record is None:
+        return None
+    review = Review.model_validate(record.payload)
+    if current_run(row, review.run.pod_uid) != review.run:
+        return None
+    if review.expected_at is not None and not persistent_workspace(row):
+        return None
+    return review
+
+
+async def record_delivery(
+    session: AsyncSession, run: Run, warning_id: str, *, delivered: bool
+) -> bool:
+    """Record a trusted notifier result under the same locks as owner replies.
+
+    Retry pending/failed deliveries with the same warning ID as deduplication
+    key. A late failure cannot undo a receipt. Caller owns the transaction.
+    """
+    row = await GPUInstance.one_by_id(
+        session, run.instance_id, for_update=True, refresh=True
+    )
+    record = await get_record(session, run.instance_id, lock=True)
+    review = current_review(row, record) if row else None
+    if not review or review.run != run or not review.accepts(warning_id, utc_now()):
+        return False
+    warning = review.warning
+    status = "delivered" if delivered is True else "failed"
+    if warning.delivery not in (status, "delivered"):
+        warning = warning.model_copy(update={"delivery": status})
+        review = review.model_copy(
+            update={"warning": warning, "version": review.version + 1}
+        )
+        record.payload = review.model_dump(mode="json")
+        await session.flush()
+    return True
+
+
 class IdleRecorder:
     """One per trusted collector process. Each call joins the caller's transaction."""
 
-    def __init__(self, clock: Callable[[], datetime] = utc_now):
+    def __init__(
+        self,
+        clock: Callable[[], datetime] = utc_now,
+        warning_minutes: int = GPU_INSTANCE_IDLE_WARNING_MINUTES,
+    ):
+        if type(warning_minutes) is not int or not 0 < warning_minutes < 240:
+            raise ValueError("Warning lead must be between 1 and 239 minutes")
+        self.lead = timedelta(minutes=warning_minutes)
         self.clock = clock
         self.observer = uuid4().hex
+
+    def _warn(self, review, previous):
+        if review.reason not in ("observing", "idle"):
+            return review
+        same_cycle = (
+            previous
+            and previous.run == review.run
+            and previous.observer == review.observer
+            and previous.expected_at == review.expected_at
+        )
+        warning = previous.warning if same_cycle else None
+        if not warning and review.covered_until >= review.expected_at - self.lead:
+            warning = IdleWarning(id=uuid4().hex, created_at=review.checked_at)
+        return review.model_copy(update={"warning": warning})
 
     async def record(
         self,
@@ -178,6 +263,7 @@ class IdleRecorder:
         review = review_idle(
             activity, previous, observer=self.observer, workload=workload
         )
+        review = self._warn(review, previous)
         if record is None:
             record = GPUInstanceIdleRecord(instance_id=row.id)
             session.add(record)

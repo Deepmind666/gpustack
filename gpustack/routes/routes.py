@@ -70,6 +70,7 @@ from gpustack.routes import (
     gpu_instance_types,
     gpu_instance_type_flavors,
     gpu_instances,
+    gpu_instance_idle,
     personal_work_volumes,
 )
 
@@ -367,6 +368,11 @@ model_routers = [
     },
     {
         "router": gpu_instances.router,
+        "prefix": "/gpu-instances",
+        "tags": ["GPU Instances"],
+    },
+    {
+        "router": gpu_instance_idle.router,
         "prefix": "/gpu-instances",
         "tags": ["GPU Instances"],
     },
