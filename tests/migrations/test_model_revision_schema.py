@@ -275,7 +275,8 @@ def test_single_head_includes_personal_bindings_after_v24():
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
     head = scripts.get_current_head()
-    assert head == "bd310daa1874"
+    assert head == "d88e5f7102a9"
+    assert scripts.get_revision("d88e5f7102a9").down_revision == "bd310daa1874"
     assert scripts.get_revision("bd310daa1874").down_revision == "9320a8c533c1"
     assert scripts.get_revision("9320a8c533c1").down_revision == "7db18c6f235a"
     chain = scripts.iterate_revisions(head, "b6e37a509d24")
@@ -485,6 +486,10 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 == ScriptDirectory.from_config(config).get_current_head()
             )
             inspector = sa.inspect(connection)
+            columns = {
+                col["name"]: col for col in inspector.get_columns("gpu_instances")
+            }
+            assert columns["system_disk_origin"]["nullable"]
             assert "router_image_sources" in inspector.get_table_names()
             assert "router_override_entries" in inspector.get_table_names()
             assert any(
@@ -507,6 +512,9 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
         command.downgrade(config, "f8c4a291bd65")
         with engine.connect() as connection:
             inspector = sa.inspect(connection)
+            assert [col["name"] for col in inspector.get_columns("gpu_instances")] == [
+                "id"
+            ]
             assert "router_image_sources" not in inspector.get_table_names()
             assert "router_override_entries" not in inspector.get_table_names()
             models = sa.Table("models", sa.MetaData(), autoload_with=connection)
@@ -571,6 +579,9 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         command.downgrade(config, "f8c4a291bd65")
         with engine.connect() as connection:
             inspector = sa.inspect(connection)
+            assert [col["name"] for col in inspector.get_columns("gpu_instances")] == [
+                "id"
+            ]
             assert "router_image_sources" not in inspector.get_table_names()
             assert "router_override_entries" not in inspector.get_table_names()
     finally:
