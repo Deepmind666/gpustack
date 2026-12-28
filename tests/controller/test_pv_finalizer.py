@@ -22,6 +22,7 @@ from gpustack.gpu_instances.controllers import GPUInstancePersistentVolumeContro
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -56,6 +57,7 @@ async def engine():
         for table in (
             Principal.__table__,
             GPUInstancePersistentVolume.__table__,
+            PersonalVolumeBinding.__table__,
             GPUInstance.__table__,
             Worker.__table__,
         ):

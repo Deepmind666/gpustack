@@ -27,7 +27,7 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeStatus as Status,
     PersonalVolumeBinding as Binding,
 )
-from gpustack.schemas.principals import Principal
+from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -95,7 +95,12 @@ class Choice(BaseModel):
 
 async def reserve_on_signup(session, user):
     policy = configured()
-    if policy and user.is_active:
+    if (
+        policy
+        and user.is_active
+        and user.kind == PrincipalType.USER
+        and not user.deleted_at
+    ):
         if policy.cluster_id in await personal_cluster_ids(session, user.id):
             session.add(
                 Binding(owner_principal_id=user.id, cluster_id=policy.cluster_id)
@@ -186,9 +191,12 @@ async def _allocate(session, owner, policy, storage):
         return None, None
     if inventory["volumes"]:
         choice = Choice.load(policy.directory / f"choice-{cid}-{owner}.json")
-        if not choice or not any(
-            v["id"] == choice.volume_id for v in inventory["volumes"]
-        ):
+        if not choice:
+            return None, None
+        chosen = next(
+            (v for v in inventory["volumes"] if v["id"] == choice.volume_id), None
+        )
+        if not chosen or any(m["release_with_instance"] for m in chosen["mounts"]):
             return None, None
         pv = await session.get(Volume, choice.volume_id)
         if not pv or not choice.matches(policy, pv, choice.pvc_uid):

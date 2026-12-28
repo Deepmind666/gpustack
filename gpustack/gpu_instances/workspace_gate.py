@@ -14,6 +14,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.config.config import get_global_config
 from gpustack.gpu_instances import workspaces as ws
+from gpustack.gpu_instances.workspace_retention import protected
 from gpustack.schemas.gpu_instances import GPUInstanceVolume
 from gpustack.schemas.principals import Principal, PrincipalType
 
@@ -140,6 +141,16 @@ async def enforce(session, ctx, instance, *, create=False, edit=None, ops=None):
         raise ForbiddenException(message="Invalid instance owner")
     cid = instance.cluster_id
     if policy.cluster_id != cid:
+        volume = (edit or instance.spec).volume
+        ref = volume and (volume.persistent or volume.persistent_template)
+        if ref:
+            pv = await ws.Volume.first_by_fields(
+                session, {"owner_principal_id": owner, "name": ref.name}
+            )
+            if pv and await protected(session, pv):
+                raise ConflictException(
+                    message="Workspace belongs to a different cluster"
+                )
         return None
     if ctx is not None:
         require_personal(ctx, owner, cid)

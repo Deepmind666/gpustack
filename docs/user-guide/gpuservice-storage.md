@@ -85,3 +85,19 @@ instance creation. The response carries the assigned persistent reference.
 Several instances belonging to the same user can share it. Stopped instance
 edits and starts must retain this exact reference. The controller checks
 the claim again before launch. A missing or changed claim blocks launch.
+
+### Keeping personal files
+
+Stopping or deleting a managed instance keeps its workspace. Direct volume
+deletion, automatic release, deletion of the configured storage type and
+ordinary account or cluster removal with a binding are blocked. Use a
+dedicated storage type. Personal users cannot create additional volumes on
+it or attach those volumes to another cluster. Organization storage retains
+its normal lifecycle.
+
+For a legacy template with `releaseWithInstance: true`, back up the data and
+stop the instance. As its owner, PUT the otherwise unchanged spec replacing
+`volume.persistentTemplate` with `volume.persistent` referencing the same
+name. Verify the reference before retrying enrollment or instance deletion.
+Deactivated accounts cannot enroll or start an instance. Access revocation
+for existing SSH sessions must be handled separately during offboarding.

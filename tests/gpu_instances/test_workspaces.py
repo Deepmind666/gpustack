@@ -301,3 +301,176 @@ async def test_no_fallback_on_stale_or_missing_evidence(prepared):
     ops.read_persistent_volume.side_effect = TimeoutError
     assert (await readiness(s, ctx, 7, Response())).reason == "storage_unavailable"
     assert not (await s.exec(select(GPUInstance))).all()
+
+
+@pytest.mark.asyncio
+async def test_direct_requests_cannot_allocate_or_reclaim_personal_storage(prepared):
+    from gpustack.routes import gpu_instance_persistent_volumes as volumes
+    from gpustack.gpu_instances.workspace_retention import (
+        check_user_removal,
+        check_cluster_removal,
+    )
+
+    s, ops, path, proof = prepared
+    ctx = await personal(s)
+    ctx.accessible_cluster_owner_ids = {3}
+    obj = volumes.GPUInstancePersistentVolumeCreate(name="extra", spec={"type": "nfs"})
+    with pytest.raises(ConflictException):
+        await volumes.create_gpu_instance_persistent_volume(s, ctx, obj)
+    with pytest.raises(ConflictException):
+        await volumes.delete_gpu_instance_persistent_volume(s, ctx, proof["volume_id"])
+    with pytest.raises(ForbiddenException):
+        await volumes.delete_gpu_instance_persistent_volume(
+            s, await personal(s, 2), proof["volume_id"]
+        )
+    with pytest.raises(ConflictException):
+        await check_user_removal(s, 1)
+    with pytest.raises(ConflictException):
+        await check_cluster_removal(s, 7)
+    await check_user_removal(s, 2)
+    assert (await s.exec(select(ws.Volume))).one().status.phase == "Ready"
+
+
+@pytest.mark.asyncio
+async def test_legacy_release_is_blocked_even_when_controller_receives_delete(prepared):
+    from gpustack.gpu_instances.controllers import (
+        GPUInstanceController,
+        GPUInstancePersistentVolumeController,
+    )
+    from gpustack.config.config import get_global_config
+
+    s, ops, path, proof = prepared
+    ctx = await personal(s)
+    pv = await s.get(ws.Volume, proof["volume_id"])
+    legacy = request(
+        volume={
+            "persistentTemplate": {
+                "name": pv.name,
+                "spec": pv.spec,
+                "releaseWithInstance": True,
+            }
+        }
+    )
+    row = GPUInstance(
+        name="old",
+        spec=legacy.spec,
+        status=GPUInstanceStatus(phase="Stopped"),
+        owner_principal_id=1,
+        cluster_id=7,
+        persistent_volume_id=pv.id,
+    )
+    s.add(row)
+    await s.commit()
+    with pytest.raises(ConflictException):
+        await routes.delete_gpu_instance(s, ctx, row.id)
+    instance_controller = GPUInstanceController(get_global_config())
+    await instance_controller._release_template_persistent_volume(s, row)
+    assert pv.status.phase == "Ready"
+    controller = GPUInstancePersistentVolumeController(get_global_config())
+    assert "retention" in await controller._blocked_reason(s, pv)
+    keep = request(volume={"persistent": {"name": pv.name}})
+    await routes.update_gpu_instance(s, ctx, row.id, GPUInstanceUpdate(spec=keep.spec))
+    await routes.delete_gpu_instance(s, ctx, row.id)
+    await instance_controller._release_row(s, row)
+    replacement = await routes.create_gpu_instance(s, ctx, request("replacement"))
+    assert replacement.spec.volume.persistent.name == pv.name
+    assert (await s.get(ws.Binding, (1, 7))).persistent_volume_id == pv.id
+    assert pv.status.phase == "Ready"
+
+
+@pytest.mark.asyncio
+async def test_disabled_account_and_foreign_cluster_blocked(prepared):
+    from gpustack.gpu_instances.workspace_gate import enforce
+
+    s, ops, path, proof = prepared
+    ctx = await personal(s)
+    other = request(volume={"persistent": {"name": proof["volume_name"]}})
+    other.cluster_id = 8
+    other.owner_principal_id = 1
+    with pytest.raises(ConflictException):
+        await enforce(s, ctx, other, create=True)
+    account = await s.get(Principal, 1)
+    account.is_active = False
+    await s.commit()
+    with pytest.raises(ForbiddenException):
+        await routes.create_gpu_instance(s, ctx, request())
+    account.is_active = True
+    await s.commit()
+    assert (await readiness(s, ctx, 7, Response())).ready
+
+
+@pytest.mark.parametrize(
+    "kind", [PrincipalType.SYSTEM, PrincipalType.ORG, PrincipalType.GROUP]
+)
+@pytest.mark.asyncio
+async def test_non_user_principals_are_excluded(workspace, kind):
+    s, policy, ops = workspace
+    account = Principal(id=5, name="other", kind=kind)
+    s.add(account)
+    await ws.reserve_on_signup(s, account)
+    await s.commit()
+    await ws.provision(s, 5, policy, 80)
+    assert not await s.get(ws.Binding, (5, 7))
+    ops.create_persistent_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_inactive_pending_job_resumes_only_after_reactivation(workspace):
+    s, policy, ops = workspace
+    account = await s.get(Principal, 1)
+    await ws.reserve_on_signup(s, account)
+    await s.commit()
+    account.is_active = False
+    await s.commit()
+    await ws.provision(s, 1, policy, 80)
+    assert (await s.get(ws.Binding, (1, 7))).persistent_volume_id is None
+    ops.create_persistent_volume.assert_not_called()
+    account.is_active = True
+    await s.commit()
+    await ws.provision(s, 1, policy, 80)
+    assert (await s.get(ws.Binding, (1, 7))).persistent_volume_id
+
+
+@pytest.mark.asyncio
+async def test_confirmed_legacy_choice_waits_for_explicit_retention_edit(workspace):
+    s, policy, ops = workspace
+    ctx = await personal(s)
+    name = "legacy"
+    pv = ws.Volume(
+        id=17,
+        owner_principal_id=1,
+        persistent_volume_type_id=4,
+        name=name,
+        spec=ws.Spec(type_="nfs"),
+    )
+    template = request(volume={"persistentTemplate": {"name": name, "spec": pv.spec}})
+    row = GPUInstance(
+        name="old",
+        spec=template.spec,
+        status=GPUInstanceStatus(phase="Stopped"),
+        owner_principal_id=1,
+        cluster_id=7,
+        persistent_volume_id=17,
+    )
+    s.add_all([pv, row])
+    await s.commit()
+    ops.read_persistent_volume.return_value["metadata"]["name"] = name
+    path = policy.directory / "choice-7-1.json"
+    path.write_text(
+        ws.Choice(
+            cluster_id=7,
+            owner_principal_id=1,
+            volume_id=17,
+            volume_name=name,
+            volume_type_id=4,
+            pvc_uid="claim-1",
+        ).model_dump_json()
+    )
+    await ws.provision(s, 1, policy, 80)
+    assert not await s.get(ws.Binding, (1, 7))
+    keep = request(volume={"persistent": {"name": name}})
+    await routes.update_gpu_instance(s, ctx, row.id, GPUInstanceUpdate(spec=keep.spec))
+    await ws.provision(s, 1, policy, 80)
+    assert (await s.get(ws.Binding, (1, 7))).persistent_volume_id == 17
+    assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
+    ops.create_persistent_volume.assert_not_called()

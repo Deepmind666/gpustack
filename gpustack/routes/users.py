@@ -16,6 +16,7 @@ from gpustack.api.exceptions import (
     ConflictException,
 )
 from gpustack.gpu_instances.workspaces import reserve_on_signup
+from gpustack.gpu_instances.workspace_retention import check_user_removal
 from gpustack.schemas.organizations import OrganizationPublic
 from gpustack.schemas.principals import (
     OrgRole,
@@ -428,6 +429,7 @@ async def delete_user(session: SessionDep, id: int):
     if await is_only_admin_user(session, user):
         raise ConflictException(message="Cannot delete the only admin user")
 
+    await check_user_removal(session, user.id)
     # After identity consolidation the user IS its own principal, so
     # deleting the user row also tears down every resource owned by
     # ``owner_principal_id == user.id`` via FK CASCADE. No separate

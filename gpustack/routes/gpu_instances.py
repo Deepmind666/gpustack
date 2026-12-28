@@ -41,6 +41,7 @@ from starlette.responses import StreamingResponse
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ConflictException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -55,6 +56,11 @@ from gpustack.api.tenant import (
 )
 from gpustack.gpu_instances import validate_k8s_object_name
 from gpustack.gpu_instances.workspace_gate import enforce
+from gpustack.gpu_instances.workspace_retention import (
+    legacy_release,
+    managed_type,
+    retaining_edit,
+)
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
 from gpustack.routes.gpu_instances_helper import (
@@ -490,6 +496,10 @@ async def _resolve_volume(
                 ),
             )
 
+        if await managed_type(session, owner_principal_id, pvt.id):
+            raise ConflictException(
+                message="Personal workspaces are provisioned automatically"
+            )
         pv = GPUInstancePersistentVolume(
             name=template.name,
             spec=template.spec,
@@ -683,6 +693,9 @@ async def _build_update_source(
             source["spec"] = new_spec
             return source
 
+        if await retaining_edit(session, ctx, existing_obj, new_spec):
+            source["spec"] = new_spec
+            return source
         managed_id = await enforce(session, ctx, existing_obj, edit=new_spec)
         if managed_id is not None:
             persistent_volume_id = managed_id
@@ -795,6 +808,11 @@ async def _transition_to_phase(
             )
 
         await enforce(session, ctx, ret)
+
+    elif action == "delete" and await legacy_release(session, ret):
+        raise ConflictException(
+            message="Retain the legacy volume before deletion (releaseWithInstance)"
+        )
 
     source = _build_update_phase_source(ret, target_phase)
     if action == "start":

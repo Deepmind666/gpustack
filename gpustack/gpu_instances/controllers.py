@@ -19,6 +19,7 @@ from gpustack.api.exceptions import HTTPException
 from gpustack.gpu_instances import gateway_client
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspaces import configured
+from gpustack.gpu_instances.workspace_retention import legacy_release, protected
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
@@ -1441,6 +1442,8 @@ class GPUInstanceController:
             return
         if not volume.persistent_template.release_with_instance:
             return
+        if await legacy_release(session, fresh):
+            return
         await self._release_persistent_volume(
             session,
             owner_principal_id=fresh.owner_principal_id,
@@ -1519,7 +1522,7 @@ class GPUInstanceController:
             session,
             fields={"owner_principal_id": owner_principal_id, "name": name},
         )
-        if pv is None or pv.is_deleting():
+        if pv is None or pv.is_deleting() or await protected(session, pv):
             return
         base = pv.status or GPUInstancePersistentVolumeStatus()
         updated = base.model_copy(
@@ -2109,6 +2112,8 @@ class GPUInstancePersistentVolumeController(_PersistentVolumeFinalizeController)
     SOURCE = "gpu_instance_persistent_volume_controller"
 
     async def _blocked_reason(self, session: AsyncSession, row) -> Optional[str]:
+        if await protected(session, row):
+            return "personal workspace retention prevents deletion"
         # GPUInstance -> PV is ON DELETE SET NULL, so a hard-delete would silently
         # detach a volume still mounted by a running instance. Wait until every
         # active reference clears (a deleting instance clears its ref only once

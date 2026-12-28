@@ -48,6 +48,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -100,6 +101,7 @@ async def engine():
         await conn.run_sync(GPUInstance.__table__.create)
         await conn.run_sync(GPUInstanceSSHPublicKey.__table__.create)
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
         await conn.run_sync(Worker.__table__.create)
         await conn.run_sync(Principal.__table__.create)
         await conn.run_sync(Cluster.__table__.create)
