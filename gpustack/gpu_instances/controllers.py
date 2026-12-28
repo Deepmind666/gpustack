@@ -941,13 +941,10 @@ class GPUInstanceController:
         if worker_identity.retained(fresh):
             if await self._observe_dispatched_launch(session, fresh, read):
                 return
-            if (
-                not read.get("spec", {}).get("stop")
-                or fresh.merge_from_kuberes(read).phase != self.PHASE_STOPPED
-            ):
+            if not worker_identity.matches_start_source(fresh, read):
                 await self._identity_hold(session, fresh)
                 return
-        if not worker_identity.matches(fresh, read, stopped_source=True):
+        elif not worker_identity.matches(fresh, read, stopped_source=True):
             await self._identity_hold(session, fresh)
             return
         try:
@@ -991,7 +988,14 @@ class GPUInstanceController:
         await session.refresh(fresh, with_for_update=True)
         if not fresh.is_stopping() or fresh.run_id != run:
             return
-        if not worker_identity.matches(fresh, read, stopped_source=True):
+        source = fresh.status.start_source_run_id
+        if source and worker_identity.matches_start_source(fresh, read):
+            # A withdrawal can settle while the previous worker is still stopped.
+            stopped = fresh.merge_from_kuberes(read)
+            stopped.start_source_run_id = source
+            await self._write_status(session, fresh, stopped)
+            return
+        if not worker_identity.matches(fresh, read, stopped_source=source is None):
             await self._identity_hold(session, fresh)
             return
         worker_phase = fresh.merge_from_kuberes(read).phase

@@ -54,7 +54,11 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
-from gpustack.gpu_instances import system_disk, validate_k8s_object_name
+from gpustack.gpu_instances import (
+    system_disk,
+    validate_k8s_object_name,
+    worker_identity,
+)
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspace_retention import (
     legacy_release,
@@ -834,6 +838,10 @@ async def _transition_to_phase(
     source = _build_update_phase_source(ret, target_phase)
     if action == "start":
         source["run_id"] = uuid4().hex
+        if worker_identity.retained(ret):
+            source["status"].start_source_run_id = (
+                ret.status.start_source_run_id or ret.run_id
+            )
         if managed_id and ret.spec.volume.persistent_template:
             name = ret.spec.volume.persistent_template.name
             source["spec"] = ret.spec.model_copy(

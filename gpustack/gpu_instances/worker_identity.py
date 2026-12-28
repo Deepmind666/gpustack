@@ -1,6 +1,12 @@
 """Fence retries against the durable database identity and the current launch."""
 
-from gpustack.schemas.gpu_instances import GPUInstance, KUBERES_INSTANCE_ID_LABEL
+from typing import Optional
+
+from gpustack.schemas.gpu_instances import (
+    GPUInstance,
+    GPUInstancePhase,
+    KUBERES_INSTANCE_ID_LABEL,
+)
 
 
 def retained(row: GPUInstance) -> bool:
@@ -8,7 +14,12 @@ def retained(row: GPUInstance) -> bool:
 
 
 def matches(
-    row: GPUInstance, obj: dict, *, stopped_source=False, observing=False
+    row: GPUInstance,
+    obj: dict,
+    *,
+    stopped_source=False,
+    observing=False,
+    source_run_id: Optional[str] = None,
 ) -> bool:
     """A stopped source may predate run identity or a stopped-only image edit."""
     metadata = obj.get("metadata") or {}
@@ -59,8 +70,21 @@ def matches(
             return True
         return stopped_source and (stopped or row.is_stopping() or row.is_deleting())
     if stopped:
-        run = actual.get("GPUSTACK_RUN_ID")
-        if row.is_starting() and (not run or run == row.run_id):
-            return False
-        expected.pop("GPUSTACK_RUN_ID")
+        if source_run_id:
+            expected["GPUSTACK_RUN_ID"] = source_run_id
+        else:
+            expected.pop("GPUSTACK_RUN_ID")
     return all(actual.get(k) == v for k, v in expected.items())
+
+
+def matches_start_source(row: GPUInstance, obj: dict) -> bool:
+    """Check a completed stop before dispatching or withdrawing a start."""
+    source = row.status.start_source_run_id
+    return bool(
+        source
+        and source != row.run_id
+        and (obj.get("metadata") or {}).get("resourceVersion")
+        and (obj.get("spec") or {}).get("stop") is True
+        and (obj.get("status") or {}).get("phase") == GPUInstancePhase.STOPPED
+        and matches(row, obj, stopped_source=True, source_run_id=source)
+    )

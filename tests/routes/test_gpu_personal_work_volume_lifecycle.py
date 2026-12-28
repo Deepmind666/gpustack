@@ -736,6 +736,13 @@ async def test_cancel_withdrawn_launch_and_reject_foreign_worker_run(platform):
     await call(a, "PUT", url + "/stop", 202, json={"runId": new["runId"]})
     await ctl._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    evidence = workspaces.configured().directory / f"7-{alice}-{proof.volume_id}.json"
+    evidence.touch(mode=0o640)
+    evidence.write_text(proof.model_dump_json())
+    await call(a, "PUT", url + "/start", 202)
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
 
 
 @pytest.mark.asyncio
@@ -753,6 +760,14 @@ async def test_operator_stop_after_dispatch_is_not_replayed(platform, revoke):
     for _ in range(2):
         await ctl._reconcile_instance(inst["id"], {})
     launch = await call(a, "PUT", url + "/start", 202)
+    old_run = next(
+        v for v in rows[key]["spec"]["env"] if v["name"] == "GPUSTACK_RUN_ID"
+    )
+    old_run["value"] = uuid4().hex
+    unrelated = deepcopy(rows[key])
+    await ctl._reconcile_instance(inst["id"], {})
+    assert rows[key] == unrelated
+    old_run["value"] = inst["runId"]
     await ctl._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Starting"
     assert {"name": "GPUSTACK_RUN_ID", "value": launch["runId"]} in rows[key]["spec"][
