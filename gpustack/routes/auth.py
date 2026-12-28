@@ -22,10 +22,12 @@ from gpustack.api.exceptions import (
     InvalidException,
     UnauthorizedException,
     BadRequestException,
+    PreconditionFailedException,
 )
 from gpustack.schemas.users import UpdatePassword
-from gpustack.schemas.principals import PrincipalType
-from gpustack.routes.personal_work_volumes import initialize_work_volumes
+from gpustack.gpu_instances.workspaces import reserve_on_signup
+from gpustack.schemas.principals import PrincipalType, is_user_name_conflict
+from sqlalchemy.exc import IntegrityError
 from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager, session_revocation_key
@@ -36,9 +38,11 @@ from gpustack.api.auth import (
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
     authorize_login,
+    get_user_from_jwt_token,
     is_policy_rejection,
 )
-from gpustack.server.deps import CurrentUserDep, SessionDep
+from gpustack.server.db import async_session
+from gpustack.server.deps import CurrentUserDep, ExpectedActor, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
 from gpustack.server.services import (
     RevokedSessionService,
@@ -453,7 +457,8 @@ async def _resolve_external_user(
     leak that to an unauthenticated caller.
     """
     user = await User.first_by_fields(
-        session=session, fields={"name": username, "kind": PrincipalType.USER}
+        session=session,
+        fields={"name": username, "kind": PrincipalType.USER, "deleted_at": None},
     )
     if user and user.source != expected_source:
         raise ConflictException(
@@ -501,7 +506,22 @@ async def _resolve_or_provision_external_user(
         source=expected_source,
         request_priority_class_id=default_class.id if default_class else None,
     )
-    return await User.create(session, user_info)
+    try:
+        user = await User.create(session, user_info, auto_commit=False)
+        await reserve_on_signup(session, user)
+        await session.commit()
+        await session.refresh(user)
+        return user
+    except IntegrityError as exc:
+        await session.rollback()
+        if is_user_name_conflict(exc):
+            winner = await _resolve_external_user(session, username, expected_source)
+            if winner is not None:
+                return winner
+        raise
+    except Exception:
+        await session.rollback()
+        raise
 
 
 def _saml_response_signature_kinds(xml_bytes: bytes) -> "tuple[bool, bool]":
@@ -949,7 +969,6 @@ async def saml_callback(request: Request, session: SessionDep):
 
     await authorize_login(request, session, user)
     await _sync_saml_groups_if_enabled(session, user, attributes, config)
-    await initialize_work_volumes(session, user)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
@@ -1266,7 +1285,6 @@ async def oidc_callback(request: Request, session: SessionDep):
 
     await authorize_login(request, session, user)
     await _sync_oidc_groups_if_enabled(session, user, user_data, config)
-    await initialize_work_volumes(session, user)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
@@ -1537,7 +1555,6 @@ async def cas_callback(request: Request, session: SessionDep):
     )
 
     await authorize_login(request, session, user)
-    await initialize_work_volumes(session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(username=username)
     response = RedirectResponse(url="/")
@@ -1575,7 +1592,6 @@ async def login(
 ):
     user = await authenticate_user(session, username, password)
     await authorize_login(request, session, user)
-    await initialize_work_volumes(session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,
@@ -1649,8 +1665,29 @@ def _delete_session_cookies(
         )
 
 
+async def _check_logout_actor(request: Request, actor: List[str]) -> None:
+    # Only the session cookie will be revoked. An API key or another
+    # authentication method cannot establish the owner of that cookie.
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    occurrences = sum(
+        part.partition("=")[0].strip() == SESSION_COOKIE_NAME
+        for header in request.headers.getlist("cookie")
+        for part in header.split(";")
+    )
+    if token and occurrences == 1:
+        async with async_session() as session:
+            user = await get_user_from_jwt_token(
+                session, request.app.state.jwt_manager, token
+            )
+            if user and user.is_active and actor == [str(user.id)]:
+                return
+    raise PreconditionFailedException(message="The authenticated actor has changed")
+
+
 @router.post("/logout")
-async def logout(request: Request):
+async def logout(request: Request, actor: ExpectedActor = None):
+    if actor is not None:
+        await _check_logout_actor(request, actor)
     try:
         await _revoke_session_cookie(request)
     except Exception:

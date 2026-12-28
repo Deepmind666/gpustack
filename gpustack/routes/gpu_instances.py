@@ -31,15 +31,19 @@ Route → target phase:
 """
 
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional, Union
+from decimal import DecimalException, Inexact, localcontext
+from typing import Dict, List, Optional, Tuple, Union
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends, Header
+from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ConflictException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -52,7 +56,13 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
-from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.gpu_instances import system_disk, validate_k8s_object_name
+from gpustack.gpu_instances.workspace_gate import enforce
+from gpustack.gpu_instances.workspace_retention import (
+    legacy_release,
+    managed_type,
+    retaining_edit,
+)
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
 from gpustack.routes.gpu_instances_helper import (
@@ -85,7 +95,7 @@ from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
-from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 router = APIRouter()
@@ -165,7 +175,9 @@ async def get_gpu_instance(
     )
 
 
-@router.post("", response_model=GPUInstancePublic)
+@router.post(
+    "", response_model=GPUInstancePublic, dependencies=[Depends(require_expected_actor)]
+)
 async def create_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -199,7 +211,9 @@ async def create_gpu_instance(
             raise NotFoundException(message=not_found)
         assert_cluster_gpu_service(cluster)
 
-    persistent_volume_id = await _validate_create_obj(session, ctx, create_obj)
+    persistent_volume_id, persistent_disk = await _validate_create_obj(
+        session, ctx, create_obj
+    )
 
     type_snapshot = await _resolve_type_snapshot(
         session,
@@ -222,6 +236,8 @@ async def create_gpu_instance(
     source = _build_create_source(
         create_obj, ctx.user.id, persistent_volume_id, type_snapshot
     )
+    if persistent_disk:
+        source["system_disk_origin"] = source["run_id"] = uuid4().hex
     async with handle_error(
         message="Failed to create GPU instance",
     ):
@@ -234,7 +250,11 @@ async def create_gpu_instance(
         )
 
 
-@router.put("/{id}", response_model=GPUInstancePublic)
+@router.put(
+    "/{id}",
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def update_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -245,6 +265,8 @@ async def update_gpu_instance(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
@@ -263,41 +285,68 @@ async def update_gpu_instance(
         return await _to_public_with_type(session, ret)
 
 
-@router.delete("/{id}", status_code=202, response_model=GPUInstancePublic)
+@router.delete(
+    "/{id}",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def delete_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    if_match: Optional[List[str]] = Header(
+        None,
+        alias="If-Match",
+        description="Required. Send exactly one double-quoted runId from the confirmation.",
+    ),
 ):
-    """Mark the instance for deletion (allowed from any phase)."""
+    """Delete only the launch the caller confirmed.
+
+    Invalid or missing If-Match returns 409 after authorization. Refresh and
+    obtain a new confirmation before retrying.
+    """
     return await _transition_to_phase(
         session,
         ctx,
         id,
         action="delete",
+        expected_match=if_match,
         target_phase=GPUInstancePhase.DELETING,
         fail_message="Failed to delete GPU instance",
     )
 
 
-@router.put("/{id}/stop", status_code=202, response_model=GPUInstancePublic)
+@router.put(
+    "/{id}/stop",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def stop_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    run_id: Optional[str] = Body(None, embed=True, alias="runId"),
 ):
-    """Mark the instance for stopping."""
+    """Stop only the launch the caller confirmed."""
     return await _transition_to_phase(
         session,
         ctx,
         id,
         action="stop",
+        expected_run=run_id,
         target_phase=GPUInstancePhase.STOPPING,
         fail_message="Failed to stop GPU instance",
     )
 
 
-@router.put("/{id}/start", status_code=202, response_model=GPUInstancePublic)
+@router.put(
+    "/{id}/start",
+    status_code=202,
+    response_model=GPUInstancePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def start_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -349,24 +398,31 @@ async def _validate_create_obj(
     session: AsyncSession,
     ctx: TenantContext,
     create_obj: GPUInstanceCreate,
-) -> Optional[int]:
+) -> Tuple[Optional[int], bool]:
     """Enforce create-time invariants that aren't expressible in the schema.
 
     Validates the (create-only) k8s object name, then resolves ``spec.volume``
     to a ``persistent_volume_id`` via :func:`_resolve_volume` (shared with the
     stopped-instance spec update). Returns the resolved id (``None`` for
-    ephemeral volumes) for the caller to stamp onto
-    :class:`GPUInstance.persistent_volume_id`.
+    ephemeral volumes) and whether the server enrolled this new instance
+    in persistent system storage.
     """
 
     validate_k8s_object_name(create_obj.name)
+    managed_id = await enforce(session, ctx, create_obj, create=True)
+    if managed_id is not None:
+        persist = system_disk.enabled()
+        if persist:
+            system_disk.validate_base(create_obj.spec)
+        return managed_id, persist
 
-    return await _resolve_volume(
+    volume_id = await _resolve_volume(
         session,
         ctx,
         owner_principal_id=create_obj.owner_principal_id,
         volume=create_obj.spec.volume,
     )
+    return volume_id, False
 
 
 async def _resolve_volume(
@@ -376,9 +432,7 @@ async def _resolve_volume(
     owner_principal_id: int,
     volume: Optional[GPUInstanceVolume],
 ) -> Optional[int]:
-    """Validate a ``spec.volume`` selection and resolve it to a
-    ``persistent_volume_id``. Shared by create and the stopped-instance spec
-    update.
+    """Resolve ``spec.volume`` to a ``persistent_volume_id`` at creation only.
 
     - ``spec.volume`` is required, and exactly one of ``ephemeral``,
       ``persistent``, ``persistentTemplate`` must be set.
@@ -462,6 +516,10 @@ async def _resolve_volume(
                 ),
             )
 
+        if await managed_type(session, owner_principal_id, pvt.id):
+            raise ConflictException(
+                message="Personal workspaces are provisioned automatically"
+            )
         pv = GPUInstancePersistentVolume(
             name=template.name,
             spec=template.spec,
@@ -603,6 +661,70 @@ def _build_create_source(
     return source
 
 
+def _same_capacity(original: str, requested: str) -> bool:
+    """Compare Kubernetes quantities without rounding either value to bytes."""
+    try:
+        with localcontext() as ctx:
+            # The largest binary suffix (Ei) can add 19 significant digits.
+            ctx.prec = max(len(original), len(requested)) + 19
+            ctx.traps[Inexact] = True
+            size = parse_quantity(original)
+            return size.is_finite() and size > 0 and size == parse_quantity(requested)
+    except (DecimalException, ValueError):
+        return False
+
+
+async def _validate_volume_edit(
+    session: AsyncSession, instance: GPUInstance, spec: GPUInstanceSpec
+):
+    """Keep the stopped Worker's mount identifiable on resume and deletion."""
+    original = instance.spec.volume
+    requested = spec.volume
+    volume_id = instance.persistent_volume_id
+    if volume_id is not None and spec.volume_mount != instance.spec.volume_mount:
+        raise InvalidException(
+            message="Cannot change an existing persistent volume mount path"
+        )
+    if requested == original:
+        return
+    # The Operator keeps spec.volume immutable even while stopped. Accept
+    # equivalent units but always replay the Worker's original quantity.
+    if (
+        volume_id is None
+        and original
+        and original.ephemeral
+        and requested
+        and requested.ephemeral
+        and requested == GPUInstanceVolume(ephemeral=requested.ephemeral)
+    ):
+        if not _same_capacity(
+            original.ephemeral.capacity, requested.ephemeral.capacity
+        ):
+            raise InvalidException(
+                message="Cannot change an existing ephemeral volume capacity"
+            )
+        requested.ephemeral.capacity = original.ephemeral.capacity
+        return
+    # An old template can be retained as a direct reference. A different
+    # volume reusing its name must never replace the original database row.
+    template = original and original.persistent_template
+    if (
+        volume_id is not None
+        and template
+        and requested == GPUInstanceVolume(persistent={"name": template.name})
+    ):
+        pv = await session.get(GPUInstancePersistentVolume, volume_id)
+        if (
+            pv
+            and pv.owner_principal_id == instance.owner_principal_id
+            and pv.name == template.name
+            and not pv.deleted_at
+            and not pv.is_deleting()
+        ):
+            return
+    raise InvalidException(message="Cannot replace an existing GPU instance volume")
+
+
 async def _build_update_source(
     session: AsyncSession,
     ctx: TenantContext,
@@ -623,12 +745,8 @@ async def _build_update_source(
       takes effect on the next ``/start`` when the controller re-applies the
       spec to the worker CR.
 
-    When ``spec.volume`` changes (only possible while Stopped) it is re-resolved
-    to a ``persistent_volume_id`` FK (same rules as create); an unchanged volume
-    keeps the existing FK. A volume swap only re-points the FK; it never deletes
-    the previously bound persistent volume (that could destroy user data), so an
-    auto-provisioned template PV left behind by a swap must be removed
-    explicitly via the PV delete endpoint.
+    A stopped edit keeps the original volume identity. Converting a legacy
+    template into a reference to the same volume preserves the existing FK.
     """
     source: dict = {}
 
@@ -655,20 +773,16 @@ async def _build_update_source(
             source["spec"] = new_spec
             return source
 
-        if new_spec.volume == existing_obj.spec.volume:
-            persistent_volume_id = existing_obj.persistent_volume_id
-        else:
-            persistent_volume_id = await _resolve_volume(
-                session,
-                ctx,
-                owner_principal_id=existing_obj.owner_principal_id,
-                volume=new_spec.volume,
-            )
+        await _validate_volume_edit(session, existing_obj, new_spec)
+        if await retaining_edit(session, ctx, existing_obj, new_spec):
+            source["spec"] = new_spec
+            return source
+        await enforce(session, ctx, existing_obj, edit=new_spec)
         # Resolve {{generated_*}} placeholders in the accepted spec, same as at
         # create: the stored spec must carry concrete values.
         substitute_generated_placeholders(new_spec)
         source["spec"] = new_spec
-        source["persistent_volume_id"] = persistent_volume_id
+        source["persistent_volume_id"] = existing_obj.persistent_volume_id
         # Re-stamp the type snapshot ONLY when the referenced type changed. An
         # edit to any other field (image, resources, volume) keeps the original
         # pinned snapshot, so an unrelated edit neither rebinds the instance's
@@ -715,10 +829,12 @@ def _build_update_phase_source(existing_obj: GPUInstance, phase: str) -> dict:
 # compose from (``TRANSITIONING_PHASES`` / ``INTERRUPTED_PHASES`` /
 # ``FAILED_PHASES``) are owned by the schema.
 #
-# Stop is allowed only from a settled, running phase: disallow it while the
-# instance is transitioning, interrupted, or failed (``None`` pre-create is
-# rejected at the call site).
-_STOP_DISALLOWED_FROM = TRANSITIONING_PHASES | INTERRUPTED_PHASES | FAILED_PHASES
+# Starting and NotReady must remain cancellable even when storage checks fail.
+_STOP_DISALLOWED_FROM = (
+    (TRANSITIONING_PHASES - {GPUInstancePhase.STARTING, GPUInstancePhase.NOT_READY})
+    | INTERRUPTED_PHASES
+    | FAILED_PHASES
+)
 # Start resumes an interrupted (Stopped) instance.
 _START_ALLOWED_FROM = INTERRUPTED_PHASES
 
@@ -731,6 +847,8 @@ async def _transition_to_phase(
     action: str,
     target_phase: str,
     fail_message: str,
+    expected_run: Optional[str] = None,
+    expected_match: Optional[List[str]] = None,
 ) -> GPUInstancePublic:
     """Load + ownership-check the row, gate the transition by ``action``,
     stamp the target phase, and persist. Returns the updated payload with its
@@ -739,12 +857,19 @@ async def _transition_to_phase(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
 
     current_phase = ret.status.phase if ret.status else None
     if action == "stop":
+        if not expected_run or expected_run != ret.run_id:
+            raise ConflictException(
+                message="Run changed or runId missing. Refresh before stopping.",
+                details={"code": "instance_run_mismatch"},
+            )
         if current_phase is None or current_phase in _STOP_DISALLOWED_FROM:
             raise InvalidException(
                 message=(
@@ -761,7 +886,28 @@ async def _transition_to_phase(
                 ),
             )
 
+        managed_id = await enforce(session, ctx, ret)
+
+    elif action == "delete":
+        if expected_match != [f'"{ret.run_id}"']:
+            raise ConflictException(
+                message="If-Match must contain the current quoted runId. Refresh before deleting.",
+                details={"code": "instance_run_mismatch"},
+            )
+        if await legacy_release(session, ret):
+            raise ConflictException(
+                message="Retain the legacy volume before deletion (releaseWithInstance)",
+                details={"code": "legacy_volume_release"},
+            )
+
     source = _build_update_phase_source(ret, target_phase)
+    if action == "start":
+        source["run_id"] = uuid4().hex
+        if managed_id and ret.spec.volume.persistent_template:
+            name = ret.spec.volume.persistent_template.name
+            source["spec"] = ret.spec.model_copy(
+                update={"volume": GPUInstanceVolume(persistent={"name": name})}
+            )
 
     async with handle_error(message=fail_message):
         await ret.update(

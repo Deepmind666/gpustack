@@ -714,6 +714,11 @@ async def get_user_from_jwt_token(
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to get user: {e}")
 
+    cutoff = getattr(user, "sessions_revoked_us", None)
+    if cutoff is not None:
+        started = payload.get("session_started_us")
+        if not isinstance(started, int) or started <= cutoff:
+            return None
     return user
 
 

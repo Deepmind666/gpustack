@@ -2,9 +2,7 @@
 
 import logging
 import os
-from typing import Dict, List, Optional, Set
-
-from pydantic import PositiveInt, TypeAdapter
+from typing import List, Optional, Set
 
 # Memory profiling is independent of the log level because tracing allocations
 # adds overhead to normal debug sessions.
@@ -328,11 +326,6 @@ HOST_IPC_ENV = "GPUSTACK_HOST_IPC"
 HOST_IPC = os.getenv(HOST_IPC_ENV)
 
 # GPU instance configuration
-# Opt in by mapping cluster ids to persistent volume type ids, e.g. {"1": 2}.
-# Bind ids, not type names: different Orgs can use the same storage type name.
-PERSONAL_WORK_VOLUME_TYPES = TypeAdapter(Dict[PositiveInt, PositiveInt]).validate_json(
-    os.getenv("GPUSTACK_PERSONAL_WORK_VOLUME_TYPES", "{}")
-)
 # Interval at which the controller re-observes a still-transitioning (non-
 # settled) GPU instance via an in-memory requeue, instead of writing its own
 # status back to the DB to self-trigger the next poll. Ready-row drift is

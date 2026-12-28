@@ -15,7 +15,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.config.config import (
     Config,
 )
-from gpustack.gpu_instances import gateway_client
+from gpustack.api.exceptions import HTTPException
+from gpustack.gpu_instances import gateway_client, worker_identity
+from gpustack.gpu_instances.workspace_gate import enforce
+from gpustack.gpu_instances.workspaces import configured
+from gpustack.gpu_instances.workspace_retention import legacy_release, protected
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
@@ -629,6 +633,14 @@ class GPUInstanceController:
         # a secret nobody ever created — the pod then waits in ContainerCreating
         # forever. An empty body is the right answer; the operator renders it as
         # an empty ``authorized_keys``.
+        if worker_identity.retained(fresh):
+            existing = await ops.read_instance(fresh.name)
+            if existing is not None:
+                if not worker_identity.matches(fresh, existing):
+                    raise _InstanceAssetsError(
+                        self.PHASE_CREATE_FAILED, "Worker instance identity mismatch"
+                    )
+                return
         try:
             data = await self._aggregate_ssh_public_key_data(session, fresh)
             await ops.upsert_ssh_public_key(name=fresh.name, spec={"data": data})
@@ -649,7 +661,13 @@ class GPUInstanceController:
                 pv_name = volume.persistent.name
             elif volume.persistent_template is not None:
                 pv_name = volume.persistent_template.name
-        if pv_name is not None:
+        policy = configured()
+        managed = (
+            policy
+            and policy.cluster_id == fresh.cluster_id
+            and principal_identifier == f"user-{fresh.owner_principal_id}"
+        )
+        if pv_name is not None and not managed:
             pv = await GPUInstancePersistentVolume.first_by_fields(
                 session,
                 fields={
@@ -714,7 +732,11 @@ class GPUInstanceController:
 
         # Instance CR.
         try:
-            await ops.create_instance(fresh.convert_to_kuberes())
+            created = await ops.create_instance(fresh.convert_to_kuberes())
+            if not worker_identity.matches(fresh, created):
+                raise ValueError(
+                    "Existing worker instance has a different launch identity"
+                )
         except Exception as e:
             logger.exception(f"Failed to create worker-side instance for {fresh.name}")
             raise _InstanceAssetsError(
@@ -753,11 +775,30 @@ class GPUInstanceController:
                     # reach the downstream custom resource again. The row would
                     # wait in Deleting forever, keeping the instance's name
                     # reserved and telling the user nothing.
-                    await self._release_unfinalizable_row(session, fresh)
+                    if worker_identity.retained(fresh):
+                        await self._write_phase_message(
+                            session,
+                            fresh,
+                            "Cannot confirm storage cleanup. Instance name reserved.",
+                        )
+                        self._requeue_after(fresh, self._transitioning_interval)
+                    else:
+                        await self._release_unfinalizable_row(session, fresh)
                 return
             ops = built.ops
             principal_identifier = built.principal_identifier
             async with ops:
+                if fresh.is_creating() or fresh.is_starting():
+                    try:
+                        await enforce(session, None, fresh, ops=ops)
+                    except HTTPException as exc:
+                        # Approval revocation cannot obscure an already dispatched run.
+                        read = await ops.read_instance(fresh.name)
+                        if await self._observe_dispatched_launch(session, fresh, read):
+                            return
+                        await self._write_phase_message(session, fresh, exc.message)
+                        self._requeue_after(fresh, self._transitioning_interval)
+                        return
                 # Update referenced SSH public keys if needed.
                 if (
                     not fresh.is_deleting()
@@ -843,6 +884,31 @@ class GPUInstanceController:
         # ``is_creating``) and keeps observing until the CR appears.
         await self._reconcile_observe(session, fresh, ops)
 
+    async def _observe_dispatched_launch(
+        self, session: AsyncSession, fresh: GPUInstance, read: Optional[dict]
+    ) -> bool:
+        """Once a worker has this run ID, never replay its start over a stop."""
+        if read is None:
+            return False
+        phase = fresh.merge_from_kuberes(read).phase
+        # During an upgrade an unmarked legacy launch may already be running.
+        # Permit observation only, never adoption on create or a second start.
+        legacy_running = (
+            fresh.is_starting()
+            and phase == self.PHASE_READY
+            and not read.get("spec", {}).get("stop")
+        )
+        if not worker_identity.matches(fresh, read, observing=legacy_running):
+            return False
+        if phase is None or (
+            phase == self.PHASE_STOPPED and not read.get("spec", {}).get("stop")
+        ):
+            # The worker has accepted the start but still reports the previous state.
+            self._requeue_after(fresh, self._transitioning_interval)
+        else:
+            await self._db_update_instance_status(session, fresh, read)
+        return True
+
     async def _reconcile_starting(
         self,
         session: AsyncSession,
@@ -850,15 +916,17 @@ class GPUInstanceController:
         ops: ClusterOps,
         principal_identifier: str,
     ):
-        """Clear ``spec.stop`` (rebuild if the CR is gone), then observe.
+        """Resume a stopped source, or rebuild if the CR is gone.
 
-        ``stop`` keeps the CR alive (worker reports Stopped), so /start must
-        patch ``spec.stop`` off; without it the observe below would merge the
-        worker's Stopped back and revert the row. The full row spec is
-        re-applied in the same patch so any config edit made while Stopped takes
-        effect on resume.
+        A worker with the requested run ID has already accepted this
+        launch. Observe it even if the operator has since asked it to stop.
+        Only a previous stopped launch needs its edited spec and new run ID.
         """
         read = await ops.read_instance(fresh.name)
+        run = fresh.run_id
+        await session.refresh(fresh, with_for_update=True)
+        if not fresh.is_starting() or fresh.run_id != run:
+            return
         if read is None:
             # No CR (a Stopped row whose CR was removed, or a retry before the
             # initial create) — rebuild from scratch, then re-observe.
@@ -879,9 +947,21 @@ class GPUInstanceController:
                 return
             self._requeue_after(fresh, self._transitioning_interval)
             return
+        if await self._observe_dispatched_launch(session, fresh, read):
+            return
+        if (
+            not read.get("spec", {}).get("stop")
+            or fresh.merge_from_kuberes(read).phase != self.PHASE_STOPPED
+            or not worker_identity.matches(fresh, read, stopped_source=True)
+        ):
+            await self._identity_hold(session, fresh)
+            return
         try:
             await ops.start_instance(
-                fresh.name, spec=fresh.convert_to_kuberes()["spec"]
+                fresh.name,
+                spec=fresh.convert_to_kuberes()["spec"],
+                run_id=None if worker_identity.retained(fresh) else fresh.run_id,
+                resource_version=read.get("metadata", {}).get("resourceVersion"),
             )
         except Exception:
             logger.exception(f"Failed to start worker-side instance for {fresh.name}")
@@ -914,25 +994,35 @@ class GPUInstanceController:
                 ),
             )
             return
+        run = fresh.run_id
+        await session.refresh(fresh, with_for_update=True)
+        if not fresh.is_stopping() or fresh.run_id != run:
+            return
+        if not worker_identity.matches(fresh, read, stopped_source=True):
+            await self._identity_hold(session, fresh)
+            return
         worker_phase = fresh.merge_from_kuberes(read).phase
-        if worker_phase == self.PHASE_STOPPED:
-            # Worker confirmed Stopped — write the merged status through.
+        # A newly accepted start can still expose the previous Stopped status.
+        if (
+            worker_phase in (self.PHASE_STOPPED, self.PHASE_STOPPING)
+            and read.get("spec", {}).get("stop") is True
+        ):
             await self._db_update_instance_status(session, fresh, read)
             return
-        if worker_phase != self.PHASE_STOPPING:
-            # Worker has not begun stopping yet — (re)issue the stop patch.
-            try:
-                await ops.stop_instance(fresh.name)
-            except Exception:
-                logger.exception(
-                    f"Failed to stop worker-side instance for {fresh.name}"
-                )
-                await self._write_phase_message(
-                    session,
-                    fresh,
-                    "Failed to stop worker-side instance, will retry",
-                )
-                raise
+        # Worker has not begun stopping yet — (re)issue the stop patch.
+        try:
+            await ops.stop_instance(
+                fresh.name,
+                resource_version=read.get("metadata", {}).get("resourceVersion"),
+            )
+        except Exception:
+            logger.exception(f"Failed to stop worker-side instance for {fresh.name}")
+            await self._write_phase_message(
+                session,
+                fresh,
+                "Failed to stop worker-side instance, will retry",
+            )
+            raise
         # Still stopping — hold the phase and re-observe.
         self._requeue_after(fresh, self._transitioning_interval)
 
@@ -997,9 +1087,18 @@ class GPUInstanceController:
             )
             return
 
+        if read is not None and not worker_identity.matches(
+            fresh, read, stopped_source=True
+        ):
+            await self._identity_hold(session, fresh)
+            return
         try:
             if read is not None:
-                await ops.delete_instance(fresh.name)
+                uid = read.get("metadata", {}).get("uid")
+                if worker_identity.retained(fresh) and not uid:
+                    await self._identity_hold(session, fresh)
+                    return
+                await ops.delete_instance(fresh.name, uid=uid)
             # The key is provisioned before the Instance, so even a rejected
             # create can leave one behind. Deleting an absent key is a no-op.
             await ops.delete_ssh_public_key(fresh.name)
@@ -1122,9 +1221,8 @@ class GPUInstanceController:
     ):
         """Keep the row in Deleting while its cluster cannot be reached.
 
-        The hold is clocked on the row itself, so the wait is bounded and an
-        unrelated write to the row cannot restart it. Past the bound the row is
-        released — see ``_give_up_deleting_unreachable``.
+        The timeout only releases ephemeral rows. A persistent workspace or
+        private disk keeps the name reserved until cleanup is confirmed.
 
         What this guarantees is that the row waits instead of failing: an
         unreachable cluster is an expected wait, and retrying it as a fault
@@ -1134,7 +1232,8 @@ class GPUInstanceController:
         now = datetime.now(timezone.utc)
         started = base.deleting_unreachable_since is None
         since = base.deleting_unreachable_since or now
-        if self._deleting_unreachable_expired(since, now):
+        retained = worker_identity.retained(fresh)
+        if not retained and self._deleting_unreachable_expired(since, now):
             await self._give_up_deleting_unreachable(
                 session,
                 fresh,
@@ -1149,8 +1248,10 @@ class GPUInstanceController:
             base.model_copy(
                 update={
                     "phase": GPUInstancePhase.DELETING,
-                    "phase_message": self._deleting_unreachable_message(
-                        cluster, reason
+                    "phase_message": (
+                        f"Waiting for storage cleanup on {cluster.name}: {reason}. Instance name reserved."
+                        if retained
+                        else self._deleting_unreachable_message(cluster, reason)
                     ),
                     "deleting_unreachable_since": since,
                 }
@@ -1301,6 +1402,12 @@ class GPUInstanceController:
         # names the cluster to clean it up in.
         await self._release_row(session, fresh)
 
+    async def _identity_hold(self, session, fresh):
+        await self._write_phase_message(
+            session, fresh, "Worker instance identity mismatch. Reconciliation blocked."
+        )
+        self._requeue_after(fresh, self._transitioning_interval)
+
     async def _reconcile_observe(
         self, session: AsyncSession, fresh: GPUInstance, ops: ClusterOps
     ):
@@ -1320,6 +1427,11 @@ class GPUInstanceController:
         which both stops metering and leaves it restartable.
         """
         read = await ops.read_instance(fresh.name)
+        if read is not None and not worker_identity.matches(
+            fresh, read, observing=True
+        ):
+            await self._identity_hold(session, fresh)
+            return
         if read is None:
             if fresh.is_ready() or self._unreadable_cr_expired(fresh):
                 await self._write_status(
@@ -1424,6 +1536,8 @@ class GPUInstanceController:
             return
         if not volume.persistent_template.release_with_instance:
             return
+        if await legacy_release(session, fresh):
+            return
         await self._release_persistent_volume(
             session,
             owner_principal_id=fresh.owner_principal_id,
@@ -1460,7 +1574,10 @@ class GPUInstanceController:
         row is still transitioning, re-observe via an in-memory requeue instead
         of writing (no DB write, no bus event).
         """
-        await session.refresh(fresh)
+        observed_run, observed_phase = fresh.run_id, fresh._phase()
+        await session.refresh(fresh, with_for_update=True)
+        if observed_run != fresh.run_id or observed_phase != fresh._phase():
+            return
         current = fresh.status or GPUInstanceStatus()
         if (
             current.phase == GPUInstancePhase.DELETING
@@ -1502,7 +1619,7 @@ class GPUInstanceController:
             session,
             fields={"owner_principal_id": owner_principal_id, "name": name},
         )
-        if pv is None or pv.is_deleting():
+        if pv is None or pv.is_deleting() or await protected(session, pv):
             return
         base = pv.status or GPUInstancePersistentVolumeStatus()
         updated = base.model_copy(
@@ -2092,6 +2209,8 @@ class GPUInstancePersistentVolumeController(_PersistentVolumeFinalizeController)
     SOURCE = "gpu_instance_persistent_volume_controller"
 
     async def _blocked_reason(self, session: AsyncSession, row) -> Optional[str]:
+        if await protected(session, row):
+            return "personal workspace retention prevents deletion"
         # GPUInstance -> PV is ON DELETE SET NULL, so a hard-delete would silently
         # detach a volume still mounted by a running instance. Wait until every
         # active reference clears (a deleting instance clears its ref only once

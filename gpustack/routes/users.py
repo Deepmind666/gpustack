@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import select
 
@@ -15,6 +16,8 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ConflictException,
 )
+from gpustack.gpu_instances.workspaces import reserve_on_signup
+from gpustack.gpu_instances.workspace_retention import check_user_removal
 from gpustack.schemas.organizations import OrganizationPublic
 from gpustack.schemas.principals import (
     OrgRole,
@@ -23,15 +26,20 @@ from gpustack.schemas.principals import (
     PrincipalType,
     RequestPriorityPolicyEnum,
     get_platform_principal_id,
+    is_user_name_conflict,
 )
-from gpustack.routes.personal_work_volumes import initialize_work_volumes
 from gpustack.schemas.request_priority_classes import (
     lock_request_priority_class,
     RequestPriorityClass,
     default_request_priority_class,
 )
 from gpustack.server.db import async_session
-from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
+from gpustack.server.deps import (
+    EXPECTED_ACTOR_HEADER,
+    CurrentUserDep,
+    SessionDep,
+    TenantContextDep,
+)
 from gpustack.schemas.users import (
     AuthProviderEnum,
     User,
@@ -232,6 +240,7 @@ async def create_user(session: SessionDep, user_in: UserCreate):
         # users do NOT auto-join — admin can add them later if shared
         # workspace access is needed.
         user = await User.create(session, to_create, auto_commit=False)
+        await reserve_on_signup(session, user)
         if user_in.password:
             await set_password(
                 session,
@@ -255,10 +264,17 @@ async def create_user(session: SessionDep, user_in: UserCreate):
 
         await session.commit()
         await session.refresh(user)
+    except IntegrityError as e:
+        await session.rollback()
+        if is_user_name_conflict(e):
+            raise AlreadyExistsException(
+                message=f"User with name '{user_in.username}' already exists."
+            ) from e
+        raise InternalServerErrorException(message="Failed to create user") from e
     except Exception as e:
+        await session.rollback()
         raise InternalServerErrorException(message=f"Failed to create user: {e}")
 
-    await initialize_work_volumes(session, user)
     return await _to_user_public(session, user)
 
 
@@ -423,6 +439,7 @@ async def delete_user(session: SessionDep, id: int):
     if await is_only_admin_user(session, user):
         raise ConflictException(message="Cannot delete the only admin user")
 
+    await check_user_removal(session, user.id)
     # After identity consolidation the user IS its own principal, so
     # deleting the user row also tears down every resource owned by
     # ``owner_principal_id == user.id`` via FK CASCADE. No separate
@@ -446,7 +463,8 @@ me_router = APIRouter()
 
 
 @me_router.get("/me", response_model=UserPublic)
-async def get_user_me(session: SessionDep, user: CurrentUserDep):
+async def get_user_me(session: SessionDep, user: CurrentUserDep, response: Response):
+    response.headers[EXPECTED_ACTOR_HEADER] = "supported"
     return await _to_user_public(session, user)
 
 

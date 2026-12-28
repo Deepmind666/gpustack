@@ -19,6 +19,7 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
+    PersonalVolumeBinding,
 )
 from gpustack.schemas.gpu_instance_persistent_volume_types import (
     GPUInstancePersistentVolumeType,
@@ -45,6 +46,7 @@ async def session():
         # The PV delete route checks GPUInstance holders before stamping the
         # delete phase, so the table must exist even for holder-less cases.
         await conn.run_sync(GPUInstance.__table__.create)
+        await conn.run_sync(PersonalVolumeBinding.__table__.create)
     # Mirror the app session (gpustack.server.db): expire_on_commit=False is
     # required for async SQLAlchemy so a post-commit flush doesn't try to
     # lazily reload expired attributes synchronously.

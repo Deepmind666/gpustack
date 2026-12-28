@@ -39,3 +39,52 @@ GPUStack は複数の Kubernetes クラスターを管理し、クラスター�
 !!! warning
 
     ストレージが GPU サービスインスタンスにまだ接続されている場合、クラスター側の `PersistentVolumeClaim` はすぐには削除されません。削除は遅延ポリシーに従うため、関連するインスタンスが削除されるまで `PersistentVolumeClaim` は保持され、その後にクリーンアップされます。
+
+## 管理対象の個人ワークスペース { #managed-personal-workspaces }
+
+全サーバーで対象クラスタ、専用の NFS タイプ、管理者のみが書き込める絶対パスを指定します。上限の既定値は 300000000000 バイトです。
+
+- `GPUSTACK_PERSONAL_WORK_CLUSTER_ID`
+- `GPUSTACK_PERSONAL_WORK_TYPE_ID`
+- `GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR`
+- `GPUSTACK_PERSONAL_WORK_LIMIT_BYTES`
+
+登録時に割り当てを予約し、30 秒ごとに再確認します。要求容量だけでは上限を確認できません。名前空間とパスは次のとおりです。
+
+- `gpustack-user-<user_id>`
+- `<NFS prefix>/user-<user_id>/<volume_name>`
+
+既存のボリュームを調べ、利用者と確認してから選択ファイルを作成します。他のボリュームは残し、関連付けを確認後にファイルを削除します。
+
+- `python -m gpustack.gpu_instances.personal_volumes --cluster-id ID`
+- `choice-<cluster_id>-<owner_principal_id>.json`
+- `cluster_id`, `owner_principal_id`, `volume_id`, `volume_type_id`, `volume_name`, `pvc_uid`
+
+### 起動前の確認 { #readiness-before-launch }
+
+個人セッションで準備状態を取得し、ストレージタイプ、共有書き込み、元の UID とパスを確認します。保護されたディレクトリに検証結果をアトミックに配置します。選択項目に実測した上限、UTC の秒数、共有書き込みの結果を追加します。有効期限は 24 時間です。
+
+- `GET /v2/personal-work-volumes/{cluster_id}/readiness`
+- `gpustack.user-<owner_principal_id>.<type_name>`, `ReadWriteMany`, `gpustack-user-<owner_principal_id>`
+- `pvc_uid` ← `metadata.uid`, `user-<owner_principal_id>/${pvc.metadata.name}`
+- `<cluster_id>-<owner_principal_id>-<volume_id>.json`, `limit_bytes`, `verified_at`, `shared_write`
+
+作成時はボリュームの指定を省き、マウント先のみ指定します。サーバーが起動前に再確認します。
+
+- `spec.volume` → `spec.volumeMount: /workspace`
+
+### 個人ファイルの保持 { #keeping-personal-files }
+
+停止や削除の後も個人ボリュームは残ります。移行前にバックアップして停止します。削除連動が有効な場合は登録前にテンプレートを同名の直接参照に変更します。無効なら起動時に関連付け、上限、名前、UID、パスを確認後、自動変換されます。再起動後にファイルを確認してください。
+
+- `releaseWithInstance: true`, `releaseWithInstance: false`
+- `volume.persistentTemplate` → `volume.persistent`
+
+### 永続システムディスクの利用 { #optional-persistent-system-disk }
+
+移行を適用し、ランタイムと専用ストレージを検証してから有効にします。対象は新規の管理インスタンスのみです。イメージのダイジェストを固定します。応答には登録状態が含まれ、初回の実行 ID は変わりません。以下の変数は予約済みです。インスタンスを削除するとシステム変更も消えるため、残すファイルは個人領域に置きます。
+
+- `GPUSTACK_SYSTEM_DISK_ENABLED`, `d88e5f7102a9`, `GPUSTACK_SYSTEM_DISK_ENABLED=true`, `@sha256:`
+- `systemDiskPersistent`, `system_disk_origin`
+- `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
+- `/workspace`

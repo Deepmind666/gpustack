@@ -30,7 +30,7 @@ from gpustack.schemas import (
     GPUInstanceTemplateCreate,
     GPUInstanceTemplateUpdate,
 )
-from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
 
 router = APIRouter()
 
@@ -114,7 +114,11 @@ async def get_gpu_instance_template(
     )
 
 
-@router.post("", response_model=GPUInstanceTemplatePublic)
+@router.post(
+    "",
+    response_model=GPUInstanceTemplatePublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def create_gpu_instance_template(
     session: SessionDep,
     ctx: TenantContextDep,

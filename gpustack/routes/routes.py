@@ -67,10 +67,10 @@ from gpustack.routes import (
     prometheus,
     gpu_instance_persistent_volume_types,
     gpu_instance_persistent_volumes,
-    personal_work_volumes,
     gpu_instance_types,
     gpu_instance_type_flavors,
     gpu_instances,
+    personal_work_volumes,
 )
 
 from gpustack.api.exceptions import error_responses, openai_api_error_responses
@@ -346,11 +346,6 @@ model_routers = [
         "tags": ["GPU Instance Persistent Volumes"],
     },
     {
-        "router": personal_work_volumes.router,
-        "prefix": "/personal-work-volumes",
-        "tags": ["Personal Work Volumes"],
-    },
-    {
         "router": gpu_instance_ssh_public_keys.router,
         "prefix": "/gpu-instance-ssh-public-keys",
         "tags": ["GPU Instance SSH Public Keys"],
@@ -412,6 +407,11 @@ worker_client_router.add_api_route(
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
 tenant_routers = model_routers + [
+    {
+        "router": personal_work_volumes.router,
+        "prefix": "/personal-work-volumes",
+        "tags": ["Personal Work Volumes"],
+    },
     {"router": assistant.router, "prefix": "/assistant", "tags": ["Assistant"]},
     {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
     {

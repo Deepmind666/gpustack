@@ -195,7 +195,6 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/v2/gpu-instance-persistent-volume-types"),
         ("PUT", "/v2/gpu-instance-persistent-volume-types/{id}"),
         ("DELETE", "/v2/gpu-instance-persistent-volume-types/{id}"),
-        ("POST", "/v2/personal-work-volumes/{cluster_id}"),
         ("POST", "/v2/gpu-instance-persistent-volumes"),
         ("PUT", "/v2/gpu-instance-persistent-volumes/{id}"),
         ("DELETE", "/v2/gpu-instance-persistent-volumes/{id}"),

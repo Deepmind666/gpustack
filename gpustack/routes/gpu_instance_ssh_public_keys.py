@@ -37,7 +37,7 @@ from gpustack.routes.gpu_instances_helper import (
     order_by_display_label,
 )
 from gpustack.server.db import async_session
-from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
 
 router = APIRouter()
 
@@ -103,7 +103,11 @@ async def get_gpu_instance_ssh_public_key(
     )
 
 
-@router.post("", response_model=GPUInstanceSSHPublicKeyPublic)
+@router.post(
+    "",
+    response_model=GPUInstanceSSHPublicKeyPublic,
+    dependencies=[Depends(require_expected_actor)],
+)
 async def create_gpu_instance_ssh_public_key(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -170,7 +174,7 @@ async def update_gpu_instance_ssh_public_key(
         return ret
 
 
-@router.delete("/{id}")
+@router.delete("/{id}", dependencies=[Depends(require_expected_actor)])
 async def delete_gpu_instance_ssh_public_key(
     session: SessionDep,
     ctx: TenantContextDep,
