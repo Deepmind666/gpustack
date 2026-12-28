@@ -422,3 +422,114 @@ async def test_claim_identity_must_match_worker_and_evidence(platform):
         await call(a, "POST", INSTANCES, 409, json=CREATE)
         obj[key] = original
     assert (await call(a, "GET", READY))["ready"]
+
+
+@pytest.mark.asyncio
+async def test_persistent_system_disk_lifetime(platform, monkeypatch):
+    ((a, alice), (b, _)), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    flag = "GPUSTACK_SYSTEM_DISK_ENABLED"
+    monkeypatch.delenv(flag, raising=False)
+    old = await call(a, "POST", INSTANCES, json={**CREATE, "name": "old"})
+    assert old["systemDiskPersistent"] is False
+    monkeypatch.setenv(flag, "true")
+    controller = GPUInstanceController(get_global_config())
+    controller._requeue_after = lambda *args: None
+    ns = f"gpustack-user-{alice}"
+    await controller._reconcile_instance(old["id"], {})
+    assert "GPUSTACK_SYSTEM_DISK_ORIGIN" not in str(rows[ns, "instances", "old"])
+    await call(a, "POST", INSTANCES, 422, json=CREATE)
+    request = deepcopy(CREATE)
+    request["spec"]["image"] = "registry.example/test@sha256:" + "a" * 64
+    for field in ({"systemDiskPersistent": False}, {"system_disk_origin": uuid4().hex}):
+        await call(a, "POST", INSTANCES, 422, json={**request, **field})
+    for changes in (
+        {"privileged": True},
+        {"additionalVolumes": [{"mountPath": "/home"}]},
+        {"image": "tag@sha256:" + "a" * 63},
+        {"image": "tag@sha256:" + "g" * 64},
+        {"image": "@sha256:" + "a" * 64},
+        {"volumeMounts": [{"mountPath": "/home"}]},
+        {"securityContext": {"privileged": True}},
+        {"volumes": [{"hostPath": "/tmp"}]},
+        {"env": [{"name": "GPUSTACK_DISK_DESCRIPTOR", "value": "forged"}]},
+    ):
+        await call(
+            a,
+            "POST",
+            INSTANCES,
+            422,
+            json={**request, "spec": {**request["spec"], **changes}},
+        )
+    created = await call(a, "POST", INSTANCES, json=request)
+    iid = created["id"]
+    url = f"{INSTANCES}/{iid}"
+    assert created["systemDiskPersistent"] is True
+    assert not created["spec"].get("env")
+    assert "systemDiskOrigin" not in created and "system_disk_origin" not in created
+    assert (await call(a, "GET", url))["systemDiskPersistent"] is True
+    listed = {
+        i["name"]: i["systemDiskPersistent"]
+        for i in (await call(a, "GET", INSTANCES))["items"]
+    }
+    assert listed == {"old": False, "train": True}
+    origin = created["runId"]
+
+    async def settle():
+        for _ in range(2):
+            await controller._reconcile_instance(iid, {})
+
+    def verify_worker(run):
+        spec = rows[ns, "instances", "train"]["spec"]
+        assert spec["image"] == request["spec"]["image"]
+        assert spec["volume"]["persistent"]["name"] == proof.volume_name
+        assert spec["env"] == [
+            {"name": "GPUSTACK_ENVIRONMENT_ID", "value": created["environmentId"]},
+            {"name": "GPUSTACK_RUN_ID", "value": run},
+            {"name": "GPUSTACK_SYSTEM_DISK_ORIGIN", "value": origin},
+        ]
+
+    await settle()
+    verify_worker(origin)
+    await call(a, "PUT", url + "/stop", 202)
+    await settle()
+    await call(b, "PUT", url + "/start", 403)
+    for change in (
+        {"image": "registry.example/test@sha256:" + "b" * 64},
+        {"volume": None},
+        {"volumeMount": "/other"},
+        {"additional_volumes": [{"mountPath": "/home"}]},
+        {"privileged": True},
+        {"env": [{"name": "GPUSTACK_SYSTEM_DISK_ORIGIN", "value": origin}]},
+    ):
+        await call(a, "PUT", url, 422, json={"spec": {**created["spec"], **change}})
+    updated = await call(
+        a, "PUT", url, json={"spec": {**created["spec"], "command": ["bash"]}}
+    )
+    assert updated["systemDiskPersistent"] and updated["runId"] == origin
+    monkeypatch.delenv(flag)
+    await call(a, "PUT", url + "/start", 409)
+    assert (await call(a, "GET", url))["systemDiskPersistent"] is True
+    monkeypatch.setenv(flag, "true")
+    with monkeypatch.context() as env:
+        for key in ("CLUSTER_ID", "TYPE_ID", "LIMIT_BYTES", "EVIDENCE_DIR"):
+            env.delenv("GPUSTACK_PERSONAL_WORK_" + key)
+        await call(a, "PUT", url + "/start", 409)
+    started = await call(a, "PUT", url + "/start", 202)
+    assert started["runId"] != origin
+    monkeypatch.setenv(flag, "false")
+    await controller._reconcile_instance(iid, {})
+    assert rows[ns, "instances", "train"]["spec"]["stop"]
+    monkeypatch.setenv(flag, "true")
+    await settle()
+    verify_worker(started["runId"])
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    monkeypatch.setenv(flag, "false")
+    await call(a, "DELETE", url, 202)
+    await settle()
+    assert (ns, "instances", "train") not in rows
+    assert rows[ns, CLAIMS, proof.volume_name]["metadata"]["uid"] == proof.pvc_uid
+    monkeypatch.setenv(flag, "true")
+    replacement = await call(a, "POST", INSTANCES, json=request)
+    assert replacement["environmentId"] != created["environmentId"]
+    assert replacement["runId"] != origin

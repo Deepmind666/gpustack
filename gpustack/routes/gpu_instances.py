@@ -31,7 +31,7 @@ Route → target phase:
 """
 
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends
@@ -54,7 +54,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
-from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.gpu_instances import system_disk, validate_k8s_object_name
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspace_retention import (
     legacy_release,
@@ -209,7 +209,9 @@ async def create_gpu_instance(
             raise NotFoundException(message=not_found)
         assert_cluster_gpu_service(cluster)
 
-    persistent_volume_id = await _validate_create_obj(session, ctx, create_obj)
+    persistent_volume_id, persistent_disk = await _validate_create_obj(
+        session, ctx, create_obj
+    )
 
     type_snapshot = await _resolve_type_snapshot(
         session,
@@ -232,6 +234,8 @@ async def create_gpu_instance(
     source = _build_create_source(
         create_obj, ctx.user.id, persistent_volume_id, type_snapshot
     )
+    if persistent_disk:
+        source["system_disk_origin"] = source["run_id"] = uuid4().hex
     async with handle_error(
         message="Failed to create GPU instance",
     ):
@@ -380,27 +384,31 @@ async def _validate_create_obj(
     session: AsyncSession,
     ctx: TenantContext,
     create_obj: GPUInstanceCreate,
-) -> Optional[int]:
+) -> Tuple[Optional[int], bool]:
     """Enforce create-time invariants that aren't expressible in the schema.
 
     Validates the (create-only) k8s object name, then resolves ``spec.volume``
     to a ``persistent_volume_id`` via :func:`_resolve_volume` (shared with the
     stopped-instance spec update). Returns the resolved id (``None`` for
-    ephemeral volumes) for the caller to stamp onto
-    :class:`GPUInstance.persistent_volume_id`.
+    ephemeral volumes) and whether the server enrolled this new instance
+    in persistent system storage.
     """
 
     validate_k8s_object_name(create_obj.name)
     managed_id = await enforce(session, ctx, create_obj, create=True)
     if managed_id is not None:
-        return managed_id
+        persist = system_disk.enabled()
+        if persist:
+            system_disk.validate_base(create_obj.spec)
+        return managed_id, persist
 
-    return await _resolve_volume(
+    volume_id = await _resolve_volume(
         session,
         ctx,
         owner_principal_id=create_obj.owner_principal_id,
         volume=create_obj.spec.volume,
     )
+    return volume_id, False
 
 
 async def _resolve_volume(

@@ -13,7 +13,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
 )
 from gpustack.config.config import get_global_config
-from gpustack.gpu_instances import workspaces as ws
+from gpustack.gpu_instances import system_disk, workspaces as ws
 from gpustack.gpu_instances.workspace_retention import protected
 from gpustack.schemas.gpu_instances import GPUInstanceVolume
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -131,11 +131,17 @@ async def assess(session, owner, policy, ops=None):
 async def enforce(session, ctx, instance, *, create=False, edit=None, ops=None):
     """Supply the reference on create. Reject swaps on edits and restarts."""
     policy = ws.configured()
+    if not create:
+        system_disk.check_existing(instance, policy, edit)
     if not policy:
         return None
     owner = instance.owner_principal_id
     principal = await session.get(Principal, owner)
     if principal and principal.kind == PrincipalType.ORG:
+        if getattr(instance, "system_disk_origin", None) is not None:
+            raise ForbiddenException(
+                message="Persistent system disks require personal ownership"
+            )
         return None
     if not principal or principal.kind != PrincipalType.USER:
         raise ForbiddenException(message="Invalid instance owner")

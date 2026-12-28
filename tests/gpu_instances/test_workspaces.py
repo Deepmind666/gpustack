@@ -515,3 +515,24 @@ async def test_untrusted_evidence_cannot_authorize_a_launch(prepared):
     target = path.rename(path.parent / "other")
     path.symlink_to(target)
     assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
+
+
+@pytest.mark.asyncio
+async def test_system_disk_policy_excludes_org_and_unmanaged_rows(
+    prepared, monkeypatch
+):
+    s, _, _, _ = prepared
+    ctx = await personal(s)
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", "true")
+    s.add(Principal(id=3, name="department", kind=PrincipalType.ORG))
+    await s.commit()
+    for owner, cid in ((3, 7), (1, 8)):
+        obj = request(volume={"ephemeral": {}})
+        obj.owner_principal_id = owner
+        obj.cluster_id = cid
+        assert await routes._validate_create_obj(s, ctx, obj) == (None, False)
+    for key in ("CLUSTER_ID", "TYPE_ID", "EVIDENCE_DIR"):
+        monkeypatch.delenv("GPUSTACK_PERSONAL_WORK_" + key)
+    obj = request(volume={"ephemeral": {}})
+    obj.owner_principal_id = 1
+    assert await routes._validate_create_obj(s, ctx, obj) == (None, False)

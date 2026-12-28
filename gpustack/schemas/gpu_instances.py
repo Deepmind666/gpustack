@@ -26,8 +26,47 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
 
-_IDENTITY_KEYS = {"environmentId", "environment_id", "runId", "run_id"}
-_IDENTITY_ENV = {"GPUSTACK_ENVIRONMENT_ID", "GPUSTACK_RUN_ID"}
+_IDENTITY_ENV = {
+    "GPUSTACK_ENVIRONMENT_ID",
+    "GPUSTACK_RUN_ID",
+    "GPUSTACK_SYSTEM_DISK_ORIGIN",
+    "GPUSTACK_DISK_DESCRIPTOR",
+}
+_IDENTITY_KEYS = _IDENTITY_ENV | {
+    "environmentId",
+    "environment_id",
+    "runId",
+    "run_id",
+    "systemDiskOrigin",
+    "system_disk_origin",
+    "systemDiskPersistent",
+    "system_disk_persistent",
+    "diskDescriptor",
+    "disk_descriptor",
+}
+_UNSUPPORTED_FIELDS = {
+    "privileged",
+    "securityContext",
+    "security_context",
+    "hostPath",
+    "host_path",
+    "mounts",
+    "volumeMounts",
+    "volume_mounts",
+    "volumes",
+    "additionalVolumes",
+    "additional_volumes",
+    "extraVolumes",
+    "extra_volumes",
+    "extraMounts",
+    "extra_mounts",
+    "extraVolumeMounts",
+    "extra_volume_mounts",
+    "capabilities",
+    "hostPID",
+    "hostIPC",
+    "hostNetwork",
+}
 
 
 def _identity() -> str:
@@ -662,6 +701,15 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         default_factory=_identity, max_length=32, unique=True, index=True
     )
 
+    # Only the initial launch may initialize this instance's private upper layer.
+    system_disk_origin: Optional[str] = Field(
+        default=None, max_length=32, nullable=True
+    )
+
+    @property
+    def system_disk_persistent(self) -> bool:
+        return self.system_disk_origin is not None
+
     # Record the cluster where the GPU instance is running for auditing and management purposes.
     cluster_id: Optional[int] = Field(
         default=None,
@@ -833,17 +881,26 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
             if tmpl is not None:
                 volume["persistent"] = {"name": tmpl["name"]}
 
+        # Strip untrusted legacy values even when the instance has no workspace.
+        if "env" in spec:
+            spec["env"] = [e for e in spec["env"] if e["name"] not in _IDENTITY_ENV]
         if volume and volume.get("persistent"):
-            # Inject into the worker copy only. Old stored specs may predate
-            # validation. Ephemeral images can require an untouched environment.
-            spec["env"] = [
-                item
-                for item in spec.get("env", [])
-                if item["name"] not in _IDENTITY_ENV
-            ] + [
-                {"name": "GPUSTACK_ENVIRONMENT_ID", "value": self.environment_id},
-                {"name": "GPUSTACK_RUN_ID", "value": self.run_id},
-            ]
+            env = spec.setdefault("env", [])
+            env.extend(
+                [
+                    {"name": "GPUSTACK_ENVIRONMENT_ID", "value": self.environment_id},
+                    {"name": "GPUSTACK_RUN_ID", "value": self.run_id},
+                ]
+            )
+            if self.system_disk_persistent:
+                env.append(
+                    {
+                        "name": "GPUSTACK_SYSTEM_DISK_ORIGIN",
+                        "value": self.system_disk_origin,
+                    }
+                )
+        elif self.system_disk_persistent:
+            raise ValueError("Persistent system disk requires a workspace")
 
         spec.pop("sshPublicKeys", None)
         spec["sshPublicKey"] = {"name": self.name}
@@ -889,20 +946,28 @@ class GPUInstanceUpdate(GPUInstanceBase):
         if cls is GPUInstancePublic or not isinstance(values, dict):
             return values
         spec = values.get("spec")
-        if _IDENTITY_KEYS.intersection(values) or (
-            isinstance(spec, dict) and _IDENTITY_KEYS.intersection(spec)
-        ):
-            raise ValueError("Environment and run IDs are assigned by the server")
+        volume = spec.get("volume") if isinstance(spec, dict) else None
+        for section in (values, spec, volume):
+            if not isinstance(section, dict):
+                continue
+            if _IDENTITY_KEYS.intersection(section):
+                raise ValueError(
+                    "Instance identity and system disk are assigned by the server"
+                )
+            if _UNSUPPORTED_FIELDS.intersection(section):
+                raise ValueError("Privileges and extra mounts are not supported")
         return values
 
     @model_validator(mode="after")
     def reject_identity_env(self):
-        if (
-            not isinstance(self, GPUInstancePublic)
-            and self.spec
-            and any(e.name in _IDENTITY_ENV for e in self.spec.env or [])
-        ):
-            raise ValueError("Instance environment and run variables are reserved")
+        if not self.spec or not self.spec.env:
+            return self
+        clean = [e for e in self.spec.env if e.name not in _IDENTITY_ENV]
+        if len(clean) != len(self.spec.env):
+            if not isinstance(self, GPUInstancePublic):
+                raise ValueError("Instance identity and disk variables are reserved")
+            # A historical input must not appear as an editable environment variable.
+            self.spec = self.spec.model_copy(update={"env": clean})
         return self
 
     spec: Optional[GPUInstanceSpec] = None
@@ -957,6 +1022,7 @@ class GPUInstancePublic(GPUInstanceCreate, PublicFields):
 
     environment_id: Optional[str] = None
     run_id: Optional[str] = None
+    system_disk_persistent: bool = False
     creator_id: Optional[int] = None
     """
     Reference to the principal who created the GPU instance.

@@ -109,3 +109,33 @@ stop the instance. As its owner, PUT the otherwise unchanged spec replacing
 name. Verify the reference before retrying enrollment or instance deletion.
 Deactivated accounts cannot enroll or start an instance. Access revocation
 for existing SSH sessions must be handled separately during offboarding.
+
+### Optional persistent system disk
+
+Leave `GPUSTACK_SYSTEM_DISK_ENABLED` unset until the operator and node
+runtime support persistent system disks and their deletion. The server
+only supplies trusted launch identities. It cannot save or restore a
+filesystem by itself. Apply migration `d88e5f7102a9` before deploying the
+new server. Configure the same policy on every server replica.
+
+Set `GPUSTACK_SYSTEM_DISK_ENABLED=true` to enroll new instances when the
+server has verified and assigned a managed personal workspace. Existing
+instances, organization workloads and other clusters keep their original
+behavior. Enrolled instances must use an image pinned by `@sha256:` and
+64 lowercase hexadecimal digits. The base image and workspace cannot
+change. Privilege requests and additional mounts are rejected.
+
+The read-only `systemDiskPersistent` response flag reflects enrollment.
+The first run ID stays in `system_disk_origin` for the instance lifetime.
+The operator receives `GPUSTACK_SYSTEM_DISK_ORIGIN` alongside
+`GPUSTACK_ENVIRONMENT_ID` and `GPUSTACK_RUN_ID`. These variables and
+`GPUSTACK_DISK_DESCRIPTOR` are reserved. The run ID changes on each
+accepted restart. Disabling the policy blocks further launches for enrolled
+instances. Stop and delete remain available. Downgrade requires that no
+enrolled instances remain.
+
+A compatible runtime keeps per-instance changes relative to the pinned
+image. Removing the instance discards those changes. Keep files needed
+after deletion in the separate personal workspace at `/workspace`.
+The server sets no fixed system disk quota. The personal workspace limit
+applies only to the personal volume.
