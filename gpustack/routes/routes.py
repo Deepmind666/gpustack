@@ -70,6 +70,7 @@ from gpustack.routes import (
     gpu_instance_types,
     gpu_instance_type_flavors,
     gpu_instances,
+    gpu_occupancy,
 )
 
 from gpustack.api.exceptions import error_responses, openai_api_error_responses
@@ -406,6 +407,11 @@ worker_client_router.add_api_route(
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
 tenant_routers = model_routers + [
+    {
+        "router": gpu_occupancy.router,
+        "prefix": "/gpu-occupancy",
+        "tags": ["GPU Occupancy"],
+    },
     {"router": assistant.router, "prefix": "/assistant", "tags": ["Assistant"]},
     {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
     {
