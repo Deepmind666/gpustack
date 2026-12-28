@@ -349,7 +349,9 @@ async def test_personal_workspace_lifecycle(platform):
         for _ in range(2):
             await controller._reconcile_instance(ids[0], {})
 
-    await call(a, "PUT", instance + "/stop", 202)
+    await call(a, "PUT", instance + "/stop", 409)
+    stop = {"runId": before["runId"]}
+    await call(a, "PUT", instance + "/stop", 202, json=stop)
     await settle()
     assert (await call(a, "GET", instance))["status"]["phase"] == "Stopped"
     await call(b, "PUT", instance + "/start", 403)
@@ -372,6 +374,10 @@ async def test_personal_workspace_lifecycle(platform):
     assert resumed["status"]["phase"] == "Ready", resumed
     assert resumed["environmentId"] == before["environmentId"]
     assert resumed["runId"] != before["runId"]
+    await call(a, "PUT", instance + "/stop", 409, json=stop)
+    await settle()
+    assert (await call(a, "GET", instance))["status"]["phase"] == "Ready"
+    assert not rows[ns, "instances", "train"]["spec"]["stop"]
     await call(a, "DELETE", instance, 202)
     await settle()
     await call(a, "GET", instance, 404)
@@ -491,7 +497,7 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
 
     await settle()
     verify_worker(origin)
-    await call(a, "PUT", url + "/stop", 202)
+    await call(a, "PUT", url + "/stop", 202, json={"runId": origin})
     await settle()
     await call(b, "PUT", url + "/start", 403)
     for change in (
@@ -533,3 +539,180 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     replacement = await call(a, "POST", INSTANCES, json=request)
     assert replacement["environmentId"] != created["environmentId"]
     assert replacement["runId"] != origin
+
+
+@pytest.mark.asyncio
+async def test_reopen_then_revoke_cannot_strand_a_running_worker(platform):
+    ((a, alice), _), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    controller = GPUInstanceController(get_global_config())
+    controller._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+
+    async def reconcile(count=1):
+        for _ in range(count):
+            await controller._reconcile_instance(inst["id"], {})
+
+    await reconcile()
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    await reconcile(2)
+    run = await call(a, "PUT", url + "/start", 202)
+    await reconcile()
+    policy = workspaces.configured()
+    (policy.directory / f"7-{alice}-{proof.volume_id}.json").unlink()
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    await call(a, "PUT", url + "/stop", 202, json={"runId": run["runId"]})
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    await call(a, "PUT", url + "/start", 409)
+
+
+@pytest.mark.asyncio
+async def test_binding_survives_disabled_policy(platform, monkeypatch):
+    ((a, alice), _), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    controller = GPUInstanceController(get_global_config())
+    controller._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+    await controller._reconcile_instance(inst["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    for _ in range(2):
+        await controller._reconcile_instance(inst["id"], {})
+    ns = f"gpustack-user-{alice}"
+    del rows[ns, "instances", "train"], rows[ns, CLAIMS, proof.volume_name]
+    for field in ("CLUSTER_ID", "TYPE_ID", "EVIDENCE_DIR", "LIMIT_BYTES"):
+        monkeypatch.delenv("GPUSTACK_PERSONAL_WORK_" + field)
+    await call(a, "PUT", url + "/start", 409)
+    async with db.async_session() as session:
+        session.add(
+            workspaces.Cluster(
+                id=8,
+                name="second",
+                owner_principal_id=1,
+                k8s_options={"gpuInstanceOptions": {}},
+            )
+        )
+        session.add(ClusterAccess(cluster_id=8, principal_id=2))
+        await session.commit()
+    await call(
+        a,
+        "POST",
+        INSTANCES,
+        409,
+        json={
+            **CREATE,
+            "clusterId": 8,
+            "name": "other",
+            "spec": inst["spec"],
+        },
+    )
+    assert (ns, CLAIMS, proof.volume_name) not in rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release", [False, True])
+async def test_reopen_legacy_preserves_claim(platform, release):
+    ((a, alice), _), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+    controller = GPUInstanceController(get_global_config())
+    controller._requeue_after = lambda *args: None
+    await controller._reconcile_instance(inst["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    for _ in range(2):
+        await controller._reconcile_instance(inst["id"], {})
+    async with db.async_session() as session:
+        obj = await session.get(GPUInstance, inst["id"])
+        spec = obj.spec.model_dump()
+        spec["volume"] = {
+            "persistentTemplate": {
+                "name": proof.volume_name,
+                "releaseWithInstance": release,
+                "spec": {"type": "cephfs-nfs", "capacity": "8Mi"},
+            }
+        }
+        obj.spec = type(obj.spec).model_validate(spec)
+        await session.commit()
+    if release:
+        await call(a, "PUT", url + "/start", 422)
+        await call(a, "PUT", url, json={"spec": inst["spec"]})
+    ns = f"gpustack-user-{alice}"
+    meta = rows[ns, CLAIMS, proof.volume_name]["metadata"]
+    meta["uid"] = str(uuid4())
+    await call(a, "PUT", url + "/start", 409)
+    meta["uid"] = proof.pvc_uid
+    await call(a, "PUT", url + "/start", 202)
+    for _ in range(2):
+        await controller._reconcile_instance(inst["id"], {})
+    result = await call(a, "GET", url)
+    assert result["status"]["phase"] == "Ready"
+    assert result["spec"]["volume"] == inst["spec"]["volume"]
+    assert result["spec"]["volumeMount"] == "/workspace"
+    assert rows[ns, CLAIMS, proof.volume_name]["metadata"]["uid"] == proof.pvc_uid
+
+
+@pytest.mark.asyncio
+async def test_offline_deletion_reserves_name_and_never_adopts_stale_worker(
+    platform, monkeypatch
+):
+    ((a, alice), _), rows, _ = platform
+    await prepare(a, alice, rows)
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", "true")
+    body = deepcopy(CREATE)
+    body["spec"]["image"] = "registry.example/test@sha256:" + "a" * 64
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=body)
+    url = f"{INSTANCES}/{inst['id']}"
+    key = (f"gpustack-user-{alice}", "instances", "train")
+    await ctl._reconcile_instance(inst["id"], {})
+    original = deepcopy(rows[key])
+    await call(a, "DELETE", url, 202)
+    ctl._deleting_unreachable_tolerance = 0
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            ctl, "_cluster_unreachable_reason", AsyncMock(return_value="offline")
+        )
+        await ctl._reconcile_instance(inst["id"], {})
+        assert (await call(a, "GET", url))["status"]["phase"] == "Deleting"
+        await call(a, "POST", INSTANCES, 409, json=body)
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    assert key not in rows
+    rows[key] = original
+    body["spec"]["image"] = "registry.example/test@sha256:" + "b" * 64
+    new = await call(a, "POST", INSTANCES, json=body)
+    await ctl._reconcile_instance(new["id"], {})
+    public = await call(a, "GET", f"{INSTANCES}/{new['id']}")
+    assert public["status"]["phase"] == "CreateFailed"
+    assert rows[key] == original
+
+
+@pytest.mark.asyncio
+async def test_cancel_withdrawn_launch_and_reject_foreign_worker_run(platform):
+    ((a, alice), _), rows, _ = platform
+    proof = await prepare(a, alice, rows)
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+    inst = await call(a, "POST", INSTANCES, json=CREATE)
+    url = f"{INSTANCES}/{inst['id']}"
+    key = (f"gpustack-user-{alice}", "instances", "train")
+    await ctl._reconcile_instance(inst["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    other = next(v for v in rows[key]["spec"]["env"] if v["name"] == "GPUSTACK_RUN_ID")
+    other["value"] = uuid4().hex
+    await ctl._reconcile_instance(inst["id"], {})
+    assert not rows[key]["spec"].get("stop")
+    other["value"] = inst["runId"]
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    new = await call(a, "PUT", url + "/start", 202)
+    (workspaces.configured().directory / f"7-{alice}-{proof.volume_id}.json").unlink()
+    await ctl._reconcile_instance(inst["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": new["runId"]})
+    await ctl._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"

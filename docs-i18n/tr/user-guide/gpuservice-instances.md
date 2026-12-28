@@ -224,3 +224,9 @@ Bir örneği durdurmak için `Stop`'e ve tekrar başlatmak için `Start`'e tıkl
     Bir örneğin durdurulması bilgi işlem kaynaklarını serbest bırakır ve başlatılması, örneği yeniden oluşturur. Daha sonra örneğe yeni bir IP adresi atanır ve geçici depolamadaki tüm veriler kaybolur.
 
 Bir örneği silmek ve tüm kaynaklarını serbest bırakmak için `Delete` seçeneğine tıklayın.
+
+### Ortam ve çalıştırma kimliği { #environment-and-run-identity }
+
+Örnek yeniden başlatıldığında `environmentId` sabit kalır ve yeni bir `runId` atanır. Kalıcı birimde `GPUSTACK_ENVIRONMENT_ID` ve `GPUSTACK_RUN_ID` bağımlılık dizinlerini ayırmaya yarar. Paylaşılan dosyalara erişim değişmez.
+
+Durdurma onayı sırasında görülen `runId` değerini `PUT /v2/gpu-instances/{id}/stop` isteğinin JSON gövdesine ekleyin. Eksik veya eski değer 409 yanıtı verir. Listeyi yenileyip tekrar onaylayın. Kota doğrulamasının süresi dolsa da başlatma iptal edilebilir.

@@ -458,7 +458,12 @@ class ClusterOps:
             raise
 
     async def _patch_spec(
-        self, spec: _CRDSpec, name: str, body_spec: dict
+        self,
+        spec: _CRDSpec,
+        name: str,
+        body_spec: dict,
+        *,
+        resource_version: Optional[str] = None,
     ) -> Optional[dict]:
         """Merge-patch the spec of a CRD object. Return None when absent.
 
@@ -468,6 +473,8 @@ class ClusterOps:
         crd = self._crd()
         namespace = self._namespace(spec)
         body = {"spec": body_spec}
+        if resource_version:
+            body["metadata"] = {"resourceVersion": resource_version}
         try:
             if namespace is not None:
                 patched = await crd.patch_namespaced_custom_object(
@@ -843,16 +850,24 @@ class ClusterOps:
         """
         return await self._create(_INSTANCE, body, ignore_existed)
 
-    async def stop_instance(self, name: str) -> Optional[dict]:
+    async def stop_instance(
+        self, name: str, *, resource_version: Optional[str] = None
+    ) -> Optional[dict]:
         """Stop the instance by patching ``spec.stop=true``.
 
         Returns the server-acknowledged object, or ``None`` if the
         instance is gone.
         """
-        return await self._patch_spec(_INSTANCE, name, {"stop": True})
+        return await self._patch_spec(
+            _INSTANCE, name, {"stop": True}, resource_version=resource_version
+        )
 
     async def start_instance(
-        self, name: str, spec: Optional[dict] = None
+        self,
+        name: str,
+        spec: Optional[dict] = None,
+        *,
+        resource_version: Optional[str] = None,
     ) -> Optional[dict]:
         """Resume the instance by patching ``spec.stop=false``.
 
@@ -867,7 +882,9 @@ class ClusterOps:
         instance is gone.
         """
         body = {**spec, "stop": False} if spec is not None else {"stop": False}
-        return await self._patch_spec(_INSTANCE, name, body)
+        return await self._patch_spec(
+            _INSTANCE, name, body, resource_version=resource_version
+        )
 
     async def delete_instance(self, name: str) -> bool:
         """

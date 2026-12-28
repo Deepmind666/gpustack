@@ -128,13 +128,31 @@ async def assess(session, owner, policy, ops=None):
     return result, None
 
 
+async def _guard_unmanaged(session, instance, edit):
+    """A binding survives removal or relocation of the provisioning policy."""
+    owner = instance.owner_principal_id
+    vid = getattr(instance, "persistent_volume_id", None)
+    if vid:
+        pv = await session.get(ws.Volume, vid)
+        if pv and await protected(session, pv):
+            raise ConflictException(message="Original workspace policy unavailable")
+    volume = (edit or instance.spec).volume
+    ref = volume and (volume.persistent or volume.persistent_template)
+    if ref:
+        pv = await ws.Volume.first_by_fields(
+            session, {"owner_principal_id": owner, "name": ref.name}
+        )
+        if pv and await protected(session, pv):
+            raise ConflictException(message="Workspace belongs to a managed cluster")
+
+
 async def enforce(session, ctx, instance, *, create=False, edit=None, ops=None):
     """Supply the reference on create. Reject swaps on edits and restarts."""
     policy = ws.configured()
     if not create:
         system_disk.check_existing(instance, policy, edit)
     if not policy:
-        return None
+        return await _guard_unmanaged(session, instance, edit)
     owner = instance.owner_principal_id
     principal = await session.get(Principal, owner)
     if principal and principal.kind == PrincipalType.ORG:
@@ -147,17 +165,7 @@ async def enforce(session, ctx, instance, *, create=False, edit=None, ops=None):
         raise ForbiddenException(message="Invalid instance owner")
     cid = instance.cluster_id
     if policy.cluster_id != cid:
-        volume = (edit or instance.spec).volume
-        ref = volume and (volume.persistent or volume.persistent_template)
-        if ref:
-            pv = await ws.Volume.first_by_fields(
-                session, {"owner_principal_id": owner, "name": ref.name}
-            )
-            if pv and await protected(session, pv):
-                raise ConflictException(
-                    message="Workspace belongs to a different cluster"
-                )
-        return None
+        return await _guard_unmanaged(session, instance, edit)
     if ctx is not None:
         require_personal(ctx, owner, cid)
     elif cid not in await ws.personal_cluster_ids(session, owner):
@@ -175,6 +183,23 @@ async def enforce(session, ctx, instance, *, create=False, edit=None, ops=None):
     expected = GPUInstanceVolume(persistent={"name": pv.name})
     if create:
         spec.volume = expected
-    elif spec.volume != expected or instance.persistent_volume_id != pv.id:
+    elif instance.persistent_volume_id != pv.id or (
+        spec.volume != expected and not _can_adopt(instance, pv, edit)
+    ):
         raise InvalidException(message="Instance does not match the personal workspace")
     return pv.id
+
+
+def _can_adopt(instance, pv, edit):
+    """Only the locked start transition may normalize an already verified mount."""
+    volume = instance.spec.volume
+    template = volume and volume.persistent_template
+    return (
+        edit is None
+        and instance.is_stopped()
+        and template is not None
+        and not template.release_with_instance
+        and template.name == pv.name
+        and volume.ephemeral is None
+        and volume.persistent is None
+    )

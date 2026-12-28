@@ -107,6 +107,10 @@ For a legacy template with `releaseWithInstance: true`, back up the data and
 stop the instance. As its owner, PUT the otherwise unchanged spec replacing
 `volume.persistentTemplate` with `volume.persistent` referencing the same
 name. Verify the reference before retrying enrollment or instance deletion.
+For `releaseWithInstance: false`, stop the instance and verify the binding,
+quota, original claim UID and mount path. Starting the instance converts a
+matching template to a direct reference in the same transaction. Verify
+the original files after restart. Removing policy does not unbind a volume.
 Deactivated accounts cannot enroll or start an instance. Access revocation
 for existing SSH sessions must be handled separately during offboarding.
 

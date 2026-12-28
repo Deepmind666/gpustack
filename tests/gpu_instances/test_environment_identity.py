@@ -12,6 +12,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import ForbiddenException, InvalidException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes.gpu_instances import start_gpu_instance
+from gpustack.gpu_instances.workspaces import Volume
 from gpustack.schemas.gpu_instances import (
     GPUInstance,
     GPUInstanceCreate,
@@ -115,6 +116,7 @@ async def test_start_rotates_only_the_accepted_run():
     try:
         async with db.begin() as conn:
             await conn.run_sync(GPUInstance.__table__.create)
+            await conn.run_sync(Volume.__table__.create)
         async with AsyncSession(db, expire_on_commit=False) as session:
             row = instance("test")
             session.add(row)

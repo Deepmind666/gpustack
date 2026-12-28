@@ -234,3 +234,7 @@ workspace. Every workload with the same writable workspace can still access the
 files there. Changing an instance's base image may make installed dependencies
 incompatible. These identifiers alone do not preserve a container's writable
 layer or its running processes.
+
+When confirming a stop, send the displayed `runId` in the JSON body of
+`PUT /v2/gpu-instances/{id}/stop`. Missing or stale IDs return HTTP 409.
+Refresh and confirm again. A start can be cancelled even if its quota evidence expires.

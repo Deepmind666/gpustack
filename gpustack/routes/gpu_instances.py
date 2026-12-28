@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -315,13 +315,15 @@ async def stop_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    run_id: Optional[str] = Body(None, embed=True, alias="runId"),
 ):
-    """Mark the instance for stopping."""
+    """Stop only the launch the caller confirmed."""
     return await _transition_to_phase(
         session,
         ctx,
         id,
         action="stop",
+        expected_run=run_id,
         target_phase=GPUInstancePhase.STOPPING,
         fail_message="Failed to stop GPU instance",
     )
@@ -767,10 +769,12 @@ def _build_update_phase_source(existing_obj: GPUInstance, phase: str) -> dict:
 # compose from (``TRANSITIONING_PHASES`` / ``INTERRUPTED_PHASES`` /
 # ``FAILED_PHASES``) are owned by the schema.
 #
-# Stop is allowed only from a settled, running phase: disallow it while the
-# instance is transitioning, interrupted, or failed (``None`` pre-create is
-# rejected at the call site).
-_STOP_DISALLOWED_FROM = TRANSITIONING_PHASES | INTERRUPTED_PHASES | FAILED_PHASES
+# Starting and NotReady must remain cancellable even when storage checks fail.
+_STOP_DISALLOWED_FROM = (
+    (TRANSITIONING_PHASES - {GPUInstancePhase.STARTING, GPUInstancePhase.NOT_READY})
+    | INTERRUPTED_PHASES
+    | FAILED_PHASES
+)
 # Start resumes an interrupted (Stopped) instance.
 _START_ALLOWED_FROM = INTERRUPTED_PHASES
 
@@ -783,6 +787,7 @@ async def _transition_to_phase(
     action: str,
     target_phase: str,
     fail_message: str,
+    expected_run: Optional[str] = None,
 ) -> GPUInstancePublic:
     """Load + ownership-check the row, gate the transition by ``action``,
     stamp the target phase, and persist. Returns the updated payload with its
@@ -799,6 +804,10 @@ async def _transition_to_phase(
 
     current_phase = ret.status.phase if ret.status else None
     if action == "stop":
+        if not expected_run or expected_run != ret.run_id:
+            raise ConflictException(
+                message="Run changed or runId missing. Refresh before stopping."
+            )
         if current_phase is None or current_phase in _STOP_DISALLOWED_FROM:
             raise InvalidException(
                 message=(
@@ -815,7 +824,7 @@ async def _transition_to_phase(
                 ),
             )
 
-        await enforce(session, ctx, ret)
+        managed_id = await enforce(session, ctx, ret)
 
     elif action == "delete" and await legacy_release(session, ret):
         raise ConflictException(
@@ -825,6 +834,11 @@ async def _transition_to_phase(
     source = _build_update_phase_source(ret, target_phase)
     if action == "start":
         source["run_id"] = uuid4().hex
+        if managed_id and ret.spec.volume.persistent_template:
+            name = ret.spec.volume.persistent_template.name
+            source["spec"] = ret.spec.model_copy(
+                update={"volume": GPUInstanceVolume(persistent={"name": name})}
+            )
 
     async with handle_error(message=fail_message):
         await ret.update(

@@ -76,7 +76,9 @@ class FakeOps:
         self.read_instance = AsyncMock(
             return_value=read_return, side_effect=read_side_effect
         )
-        self.create_instance = AsyncMock()
+        self.create_instance = AsyncMock(
+            return_value={"metadata": {"labels": {"gpustack.ai/instance-id": "1"}}}
+        )
         self.delete_instance = AsyncMock()
         self.delete_ssh_public_key = AsyncMock()
         self.upsert_ssh_public_key = AsyncMock()

@@ -43,3 +43,52 @@ GPUStack 可管理多个 Kubernetes 集群，并提供统一界面，在这些�
 !!! warning
 
     如果存储仍挂载在 GPU 服务实例上，集群侧的 `PersistentVolumeClaim` 不会立即移除。由于删除采用延迟策略，`PersistentVolumeClaim` 会保留到关联实例删除后才被清理。
+
+## 托管个人工作目录 { #managed-personal-workspaces }
+
+在所有服务端配置以下参数，指定集群、专用 NFS 类型和仅管理员可写的绝对路径。第四项默认值为 300000000000 字节。
+
+- `GPUSTACK_PERSONAL_WORK_CLUSTER_ID`
+- `GPUSTACK_PERSONAL_WORK_TYPE_ID`
+- `GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR`
+- `GPUSTACK_PERSONAL_WORK_LIMIT_BYTES`
+
+开户时预留绑定，后台每 30 秒复查一次。申请容量后还须实测限额。命名空间和目录如下。
+
+- `gpustack-user-<user_id>`
+- `<NFS prefix>/user-<user_id>/<volume_name>`
+
+先盘点已有卷，和用户确认主卷，再写入选择文件。保留其余卷，确认绑定后移走选择文件。
+
+- `python -m gpustack.gpu_instances.personal_volumes --cluster-id ID`
+- `choice-<cluster_id>-<owner_principal_id>.json`
+- `cluster_id`, `owner_principal_id`, `volume_id`, `volume_type_id`, `volume_name`, `pvc_uid`
+
+### 启动前检查 { #readiness-before-launch }
+
+用个人会话确认目录就绪。核对存储类型、多节点写入、原声明编号和路径。将以下核验文件原子写入受保护目录。除选择字段外，记录实际限额、UTC 秒数和共享写入结果。24 小时后失效。
+
+- `GET /v2/personal-work-volumes/{cluster_id}/readiness`
+- `gpustack.user-<owner_principal_id>.<type_name>`, `ReadWriteMany`, `gpustack-user-<owner_principal_id>`
+- `pvc_uid` ← `metadata.uid`, `user-<owner_principal_id>/${pvc.metadata.name}`
+- `<cluster_id>-<owner_principal_id>-<volume_id>.json`, `limit_bytes`, `verified_at`, `shared_write`
+
+创建时省略卷字段，只传挂载目录。服务端选卷。启动前再次核对。
+
+- `spec.volume` → `spec.volumeMount: /workspace`
+
+### 保留个人文件 { #keeping-personal-files }
+
+停机和删除实例均保留个人卷。旧实例先备份并停机。若随实例释放，接管前将模板改为同名直接引用。若不释放，服务端在启动时核验绑定、额度、卷名、UID 和路径并自动转换。重开核对原文件。关闭配置不会解除绑定。
+
+- `releaseWithInstance: true`, `releaseWithInstance: false`
+- `volume.persistentTemplate` → `volume.persistent`
+
+### 可选持久系统盘 { #optional-persistent-system-disk }
+
+先迁移数据库，验证节点运行时和专用存储后再启用。仅适用于新建的受管实例，基础镜像必须固定摘要。返回字段表示已登记，首轮运行编号保持不变。以下变量由平台保留。删除实例会删除系统改动，跨实例文件请放在个人盘。
+
+- `GPUSTACK_SYSTEM_DISK_ENABLED`, `d88e5f7102a9`, `GPUSTACK_SYSTEM_DISK_ENABLED=true`, `@sha256:`
+- `systemDiskPersistent`, `system_disk_origin`
+- `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
+- `/workspace`
