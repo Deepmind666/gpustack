@@ -31,6 +31,11 @@ from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.principals import Principal, PrincipalType
 
 
+def publish(path, text):
+    path.touch(mode=0o640)
+    path.write_text(text)
+
+
 @pytest_asyncio.fixture
 async def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_CLUSTER_ID", "7")
@@ -134,7 +139,8 @@ async def test_explicit_legacy_choice_checks_owner_and_worker_uid(workspace):
     await ws.provision(s, 1, policy, 80)
     assert not await s.get(ws.Binding, (1, 7))
     for vid, uid in [(20, "claim-1"), (11, "old"), (11, "claim-1")]:
-        path.write_text(
+        publish(
+            path,
             json.dumps(
                 dict(
                     cluster_id=7,
@@ -144,7 +150,7 @@ async def test_explicit_legacy_choice_checks_owner_and_worker_uid(workspace):
                     volume_type_id=4,
                     pvc_uid=uid,
                 )
-            )
+            ),
         )
         await ws.provision(s, 1, policy, 80)
         slot = await s.get(ws.Binding, (1, 7))
@@ -202,7 +208,7 @@ async def prepared(workspace):
         verified_at=int(time()),
     )
     path = policy.directory / f"7-1-{pv.id}.json"
-    path.write_text(json.dumps(proof))
+    publish(path, json.dumps(proof))
     return s, ops, path, proof
 
 
@@ -290,12 +296,12 @@ async def test_no_fallback_on_stale_or_missing_evidence(prepared):
         dict(verified_at=int(time()) + 100),
         dict(shared_write=False),
     ]:
-        path.write_text(json.dumps({**proof, **changes}))
+        publish(path, json.dumps({**proof, **changes}))
         with pytest.raises(ConflictException):
             await routes.create_gpu_instance(s, ctx, request())
     path.unlink()
     assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
-    path.write_text(json.dumps(proof))
+    publish(path, json.dumps(proof))
     ops.read_persistent_volume.return_value["spec"]["accessMode"] = "ReadWriteOnce"
     assert (await readiness(s, ctx, 7, Response())).reason == "shared_write_unavailable"
     ops.read_persistent_volume.side_effect = TimeoutError
@@ -456,7 +462,8 @@ async def test_confirmed_legacy_choice_waits_for_explicit_retention_edit(workspa
     await s.commit()
     ops.read_persistent_volume.return_value["metadata"]["name"] = name
     path = policy.directory / "choice-7-1.json"
-    path.write_text(
+    publish(
+        path,
         ws.Choice(
             cluster_id=7,
             owner_principal_id=1,
@@ -464,7 +471,7 @@ async def test_confirmed_legacy_choice_waits_for_explicit_retention_edit(workspa
             volume_name=name,
             volume_type_id=4,
             pvc_uid="claim-1",
-        ).model_dump_json()
+        ).model_dump_json(),
     )
     await ws.provision(s, 1, policy, 80)
     assert not await s.get(ws.Binding, (1, 7))
@@ -474,3 +481,19 @@ async def test_confirmed_legacy_choice_waits_for_explicit_retention_edit(workspa
     assert (await s.get(ws.Binding, (1, 7))).persistent_volume_id == 17
     assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
     ops.create_persistent_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_untrusted_evidence_cannot_authorize_a_launch(prepared):
+    s, ops, path, proof = prepared
+    ctx = await personal(s)
+    assert (await readiness(s, ctx, 7, Response())).ready
+    path.chmod(0o666)
+    assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
+    path.chmod(0o640)
+    path.parent.chmod(0o770)
+    assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"
+    path.parent.chmod(0o700)
+    target = path.rename(path.parent / "other")
+    path.symlink_to(target)
+    assert (await readiness(s, ctx, 7, Response())).reason == "quota_unknown"

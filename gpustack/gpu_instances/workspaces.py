@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,10 +75,30 @@ class Choice(BaseModel):
 
     @classmethod
     def load(cls, path):
+        # Both directories and evidence are installed by the operator.
+        # Check the descriptors actually read, including after atomic replacement.
+        def trusted(info):
+            return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+
+        flags = os.O_RDONLY | os.O_NOFOLLOW
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
-                return None
-            return cls.model_validate_json(path.read_bytes())
+            folder = os.open(path.parent, flags | os.O_DIRECTORY)
+            try:
+                if not trusted(os.fstat(folder)):
+                    return None
+                fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=folder)
+                try:
+                    info = os.fstat(fd)
+                    if not trusted(info) or not stat.S_ISREG(info.st_mode):
+                        return None
+                    data = os.read(fd, 4097)
+                    if len(data) > 4096 or len(data) != info.st_size:
+                        return None
+                    return cls.model_validate_json(data)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(folder)
         except (OSError, ValidationError):
             return None
 

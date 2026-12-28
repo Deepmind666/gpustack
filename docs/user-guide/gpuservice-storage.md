@@ -46,6 +46,9 @@ Operators can opt a GPU Service cluster into automatic NFS provisioning.
 Set `GPUSTACK_PERSONAL_WORK_CLUSTER_ID`, `GPUSTACK_PERSONAL_WORK_TYPE_ID` (the
 cluster owner's NFS type) and `GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR` (absolute,
 administrator-writable only) on all servers before startup.
+The directory and files must be owned by root or the server's effective
+user, with no group or world write bits. The server needs read access.
+Use a dedicated directory and regular files without symlinks.
 `GPUSTACK_PERSONAL_WORK_LIMIT_BYTES` defaults to 300000000000 decimal bytes.
 A partially specified policy fails configuration validation.
 
