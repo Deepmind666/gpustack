@@ -386,7 +386,7 @@ async def test_legacy_release_is_blocked_even_when_controller_receives_delete(pr
     s.add(row)
     await s.commit()
     with pytest.raises(ConflictException):
-        await routes.delete_gpu_instance(s, ctx, row.id)
+        await routes.delete_gpu_instance(s, ctx, row.id, if_match=[f'"{row.run_id}"'])
     instance_controller = GPUInstanceController(get_global_config())
     await instance_controller._release_template_persistent_volume(s, row)
     assert pv.status.phase == "Ready"
@@ -394,7 +394,7 @@ async def test_legacy_release_is_blocked_even_when_controller_receives_delete(pr
     assert "retention" in await controller._blocked_reason(s, pv)
     keep = request(volume={"persistent": {"name": pv.name}})
     await routes.update_gpu_instance(s, ctx, row.id, GPUInstanceUpdate(spec=keep.spec))
-    await routes.delete_gpu_instance(s, ctx, row.id)
+    await routes.delete_gpu_instance(s, ctx, row.id, if_match=[f'"{row.run_id}"'])
     await instance_controller._release_row(s, row)
     replacement = await routes.create_gpu_instance(s, ctx, request("replacement"))
     assert replacement.spec.volume.persistent.name == pv.name

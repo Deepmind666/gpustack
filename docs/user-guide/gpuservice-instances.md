@@ -238,3 +238,15 @@ layer or its running processes.
 When confirming a stop, send the displayed `runId` in the JSON body of
 `PUT /v2/gpu-instances/{id}/stop`. Missing or stale IDs return HTTP 409.
 Refresh and confirm again. A start can be cancelled even if its quota evidence expires.
+
+For `DELETE /v2/gpu-instances/{id}`, send the confirmed `runId` in a single
+`If-Match` header, including double quotes, for example
+`If-Match: "ae124f97096f4b499af605aa4909c98b"`. This applies to all disk types.
+A missing, malformed, repeated or stale value returns HTTP 409. Refresh and
+ask for confirmation again before retrying. Upgrade the admin console,
+workbench and API clients before enabling deletion on the new server.
+
+For ephemeral storage the Worker records the launch in the
+`gpustack.ai/run-id` label, leaving the container environment unchanged.
+An existing instance with a persistent volume keeps its original
+`volumeMount` even when stopped. Attempts to change the path return HTTP 422.

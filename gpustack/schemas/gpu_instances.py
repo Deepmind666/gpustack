@@ -535,6 +535,7 @@ INTERRUPTED_PHASES = frozenset({GPUInstancePhase.STOPPED})
 # ``GPUInstance.id``. The downstream watcher resolves a CR back to its row by
 # reading this label first (falling back to namespace parsing).
 KUBERES_INSTANCE_ID_LABEL = "gpustack.ai/instance-id"
+KUBERES_RUN_ID_LABEL = "gpustack.ai/run-id"
 
 
 class GPUInstanceStatus(BaseModel):
@@ -881,6 +882,7 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
             if tmpl is not None:
                 volume["persistent"] = {"name": tmpl["name"]}
 
+        labels = {KUBERES_INSTANCE_ID_LABEL: str(self.id)}
         # Strip untrusted legacy values even when the instance has no workspace.
         if "env" in spec:
             spec["env"] = [e for e in spec["env"] if e["name"] not in _IDENTITY_ENV]
@@ -901,6 +903,9 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
                 )
         elif self.system_disk_persistent:
             raise ValueError("Persistent system disk requires a workspace")
+        else:
+            # Preserve ephemeral images' environment while identifying launch retries.
+            labels[KUBERES_RUN_ID_LABEL] = self.run_id
 
         spec.pop("sshPublicKeys", None)
         spec["sshPublicKey"] = {"name": self.name}
@@ -908,7 +913,7 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         return {
             "metadata": {
                 "name": self.name,
-                "labels": {KUBERES_INSTANCE_ID_LABEL: str(self.id)},
+                "labels": labels,
             },
             "spec": spec,
         }

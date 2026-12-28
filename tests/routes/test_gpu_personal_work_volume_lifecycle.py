@@ -91,7 +91,8 @@ class WorkerObjects:
         meta["uid"] = str(uuid4())
         meta["resourceVersion"] = "1"
         if key[1] == CLAIMS:
-            assert row["spec"]["accessMode"] == "ReadWriteMany"
+            if workspaces.configured():
+                assert row["spec"]["accessMode"] == "ReadWriteMany"
             row["status"] = {
                 "phase": "Available",
                 "volume": {"name": "pvc-" + meta["uid"]},
@@ -109,6 +110,7 @@ class WorkerObjects:
             version = row["metadata"]["resourceVersion"]
             assert body.get("metadata", {}).get("resourceVersion") == version
             row["metadata"]["resourceVersion"] = str(int(version) + 1)
+            row["metadata"]["labels"].update(body["metadata"].get("labels", {}))
         row["spec"].update(body["spec"])
         if kwargs["plural"] == "instances":
             row["status"]["phase"] = "Stopped" if row["spec"]["stop"] else "Ready"
@@ -385,7 +387,8 @@ async def test_personal_workspace_lifecycle(platform):
     await settle()
     assert (await call(a, "GET", instance))["status"]["phase"] == "Ready"
     assert not rows[ns, "instances", "train"]["spec"]["stop"]
-    await call(a, "DELETE", instance, 202)
+    await call(a, "DELETE", instance, 409, headers=delete_headers(before))
+    await call(a, "DELETE", instance, 202, headers=delete_headers(resumed))
     await settle()
     await call(a, "GET", instance, 404)
     assert (ns, "instances", "train") not in rows
@@ -538,7 +541,8 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     verify_worker(started["runId"])
     assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
     monkeypatch.setenv(flag, "false")
-    await call(a, "DELETE", url, 202)
+    await call(a, "DELETE", url, 409, headers=delete_headers(created))
+    await call(a, "DELETE", url, 202, headers=delete_headers(started))
     await settle()
     assert (ns, "instances", "train") not in rows
     assert rows[ns, CLAIMS, proof.volume_name]["metadata"]["uid"] == proof.pvc_uid
@@ -691,7 +695,7 @@ async def test_offline_deletion_reserves_name_and_never_adopts_stale_worker(
     key = (f"gpustack-user-{alice}", "instances", "train")
     await ctl._reconcile_instance(inst["id"], {})
     original = deepcopy(rows[key])
-    await call(a, "DELETE", url, 202)
+    await call(a, "DELETE", url, 202, headers=delete_headers(inst))
     ctl._deleting_unreachable_tolerance = 0
     with monkeypatch.context() as ctx:
         ctx.setattr(
@@ -819,3 +823,133 @@ async def test_observe_legacy_worker_stop_only_for_existing_instance(platform):
     assert (await call(a, "GET", f"{INSTANCES}/{other['id']}"))["status"][
         "phase"
     ] == "CreateFailed"
+
+
+def delete_headers(instance):
+    return {"If-Match": f'"{instance["runId"]}"'}
+
+
+async def unmanaged(platform, monkeypatch, *, persistent=False):
+    ((client, owner), (other, _)), rows, _ = platform
+    for key in ("CLUSTER_ID", "TYPE_ID", "LIMIT_BYTES", "EVIDENCE_DIR"):
+        monkeypatch.delenv("GPUSTACK_PERSONAL_WORK_" + key)
+    body = deepcopy(CREATE)
+    body["spec"]["volume"] = (
+        {
+            "persistentTemplate": {
+                "name": "ordinary",
+                "spec": {"type": "cephfs-nfs"},
+                "releaseWithInstance": False,
+            }
+        }
+        if persistent
+        else {"ephemeral": {"capacity": "2Gi"}}
+    )
+    body["spec"]["env"] = [{"name": "LANG", "value": "C"}]
+    inst = await call(client, "POST", INSTANCES, json=body)
+    url = f"{INSTANCES}/{inst['id']}"
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+
+    async def reconcile(count=1):
+        for _ in range(count):
+            await ctl._reconcile_instance(inst["id"], {})
+
+    def worker():
+        return rows[f"gpustack-user-{owner}", "instances", "train"]
+
+    await reconcile()
+    assert (await call(client, "GET", url))["status"]["phase"] == "Ready"
+    await call(client, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    await reconcile(2)
+    assert (await call(client, "GET", url))["status"]["phase"] == "Stopped"
+    return client, other, inst, url, reconcile, worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_delete_requires_current_quoted_run(platform, monkeypatch, persistent):
+    a, b, old, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=persistent
+    )
+    run = await call(a, "PUT", url + "/start", 202)
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    current = delete_headers(run)
+    await call(b, "DELETE", url, 403, headers=current)
+    for headers in (
+        delete_headers(old),
+        {},
+        {"If-Match": "*"},
+        {"If-Match": run["runId"]},
+        {"If-Match": "W/" + current["If-Match"]},
+        {"If-Match": current["If-Match"] + ", " + delete_headers(old)["If-Match"]},
+        [("If-Match", current["If-Match"])] * 2,
+    ):
+        await call(a, "DELETE", url, 409, headers=headers)
+    await reconcile()
+    assert worker()["status"]["phase"] == "Ready"
+    await call(a, "DELETE", url, 202, headers=current)
+    await reconcile(2)
+    await call(a, "GET", url, 404)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_ephemeral_start_does_not_override_stop(platform, monkeypatch, cancel):
+    a, _, _, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    run = await call(a, "PUT", url + "/start", 202)
+    await reconcile()
+    assert not worker()["spec"]["stop"]
+    assert (await call(a, "GET", url))["status"]["phase"] == "Starting"
+    worker()["status"]["phase"] = "Stopped"
+    if cancel:
+        await call(a, "PUT", url + "/stop", 202, json={"runId": run["runId"]})
+        await reconcile()
+        assert worker()["spec"]["stop"] is True
+        assert (await call(a, "GET", url))["status"]["phase"] == "Stopping"
+    else:
+        worker()["spec"]["stop"] = True
+    stopped = deepcopy(worker())
+    await reconcile(3)
+    assert worker() == stopped
+    assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    assert worker()["spec"]["env"] == [{"name": "LANG", "value": "C"}]
+    assert worker()["metadata"]["labels"]["gpustack.ai/run-id"] == run["runId"]
+
+
+@pytest.mark.asyncio
+async def test_inflight_legacy_claim_only_observed(platform, monkeypatch):
+    a, _, _, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=True
+    )
+    await call(a, "PUT", url + "/start", 202)
+    await reconcile()
+    original = deepcopy(worker())
+    original["spec"]["env"] = [{"name": "LANG", "value": "C"}]
+    original["metadata"]["labels"].pop("gpustack.ai/run-id", None)
+    worker().update(deepcopy(original))
+    worker()["spec"]["volumeMount"] = "/other"
+    await reconcile()
+    assert (await call(a, "GET", url))["status"]["phase"] == "Starting"
+    worker().update(deepcopy(original))
+    await reconcile()
+    assert worker() == original
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_mount_edit_cannot_strand_instance(platform, monkeypatch):
+    a, _, old, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=True
+    )
+    await call(
+        a, "PUT", url, 422, json={"spec": {**old["spec"], "volumeMount": "/mydir"}}
+    )
+    assert (await call(a, "GET", url))["spec"]["volumeMount"] == "/workspace"
+    run = await call(a, "PUT", url + "/start", 202)
+    await reconcile(2)
+    assert worker()["status"]["phase"] == "Ready"
+    await call(a, "DELETE", url, 202, headers=delete_headers(run))
+    await reconcile(2)
+    await call(a, "GET", url, 404)
