@@ -89,6 +89,7 @@ class WorkerObjects:
         if key in self.rows:
             raise ApiException(status=409)
         meta["uid"] = str(uuid4())
+        meta["resourceVersion"] = "1"
         if key[1] == CLAIMS:
             assert row["spec"]["accessMode"] == "ReadWriteMany"
             row["status"] = {
@@ -104,6 +105,10 @@ class WorkerObjects:
 
     async def patch_namespaced_custom_object(self, body, **kwargs):
         row = await self.get_namespaced_custom_object(**kwargs)
+        if kwargs["plural"] == "instances":
+            version = row["metadata"]["resourceVersion"]
+            assert body.get("metadata", {}).get("resourceVersion") == version
+            row["metadata"]["resourceVersion"] = str(int(version) + 1)
         row["spec"].update(body["spec"])
         if kwargs["plural"] == "instances":
             row["status"]["phase"] = "Stopped" if row["spec"]["stop"] else "Ready"
@@ -111,7 +116,9 @@ class WorkerObjects:
         return deepcopy(row)
 
     async def delete_namespaced_custom_object(self, **kwargs):
-        await self.get_namespaced_custom_object(**kwargs)
+        row = await self.get_namespaced_custom_object(**kwargs)
+        if kwargs["plural"] == "instances":
+            assert kwargs["body"]["preconditions"]["uid"] == row["metadata"]["uid"]
         return self.rows.pop(self.key(**kwargs))
 
 
@@ -622,9 +629,6 @@ async def test_reopen_legacy_preserves_claim(platform, release):
     controller = GPUInstanceController(get_global_config())
     controller._requeue_after = lambda *args: None
     await controller._reconcile_instance(inst["id"], {})
-    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
-    for _ in range(2):
-        await controller._reconcile_instance(inst["id"], {})
     async with db.async_session() as session:
         obj = await session.get(GPUInstance, inst["id"])
         spec = obj.spec.model_dump()
@@ -637,6 +641,22 @@ async def test_reopen_legacy_preserves_claim(platform, release):
         }
         obj.spec = type(obj.spec).model_validate(spec)
         await session.commit()
+    # Upgrade a running pre-identity Worker. A different mount cannot
+    # qualify for the legacy exception, even with the right instance label.
+    worker = rows[f"gpustack-user-{alice}", "instances", "train"]["spec"]
+    worker.pop("env")
+    worker["volumeMount"] = "/other"
+    await call(a, "PUT", url + "/stop", 202, json={"runId": inst["runId"]})
+    await controller._reconcile_instance(inst["id"], {})
+    assert not worker.get("stop")
+    worker["volumeMount"] = "/workspace"
+    worker["volume"]["persistent"]["name"] = "other"
+    await controller._reconcile_instance(inst["id"], {})
+    assert not worker.get("stop")
+    worker["volume"]["persistent"]["name"] = proof.volume_name
+    for _ in range(2):
+        await controller._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
     if release:
         await call(a, "PUT", url + "/start", 422)
         await call(a, "PUT", url, json={"spec": inst["spec"]})

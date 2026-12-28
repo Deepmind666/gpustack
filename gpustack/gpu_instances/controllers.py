@@ -1079,7 +1079,11 @@ class GPUInstanceController:
             return
         try:
             if read is not None:
-                await ops.delete_instance(fresh.name)
+                uid = read.get("metadata", {}).get("uid")
+                if worker_identity.retained(fresh) and not uid:
+                    await self._identity_hold(session, fresh)
+                    return
+                await ops.delete_instance(fresh.name, uid=uid)
             # The key is provisioned before the Instance, so even a rejected
             # create can leave one behind. Deleting an absent key is a no-op.
             await ops.delete_ssh_public_key(fresh.name)

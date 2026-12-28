@@ -507,7 +507,9 @@ class ClusterOps:
                 return None
             raise
 
-    async def _delete(self, spec: _CRDSpec, name: str) -> bool:
+    async def _delete(
+        self, spec: _CRDSpec, name: str, *, uid: Optional[str] = None
+    ) -> bool:
         """Delete the object by name. Returns whether it existed (``True`` when
         a delete was issued, ``False`` when it was already gone / a 404)."""
         crd = self._crd()
@@ -515,6 +517,7 @@ class ClusterOps:
         try:
             if namespace is not None:
                 await crd.delete_namespaced_custom_object(
+                    **({"body": {"preconditions": {"uid": uid}}} if uid else {}),
                     group=spec.group,
                     version=spec.version,
                     plural=spec.plural,
@@ -886,12 +889,12 @@ class ClusterOps:
             _INSTANCE, name, body, resource_version=resource_version
         )
 
-    async def delete_instance(self, name: str) -> bool:
+    async def delete_instance(self, name: str, *, uid: Optional[str] = None) -> bool:
         """
         Delete the instance in the cluster if it exists.
         Returns whether it existed (``False`` when already gone / a 404).
         """
-        return await self._delete(_INSTANCE, name)
+        return await self._delete(_INSTANCE, name, uid=uid)
 
     #
     # Operator Setting Operations

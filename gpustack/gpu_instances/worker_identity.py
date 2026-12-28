@@ -27,18 +27,37 @@ def matches(row: GPUInstance, obj: dict, *, stopped_source=False) -> bool:
                 return False
             actual[key] = item.get("value")
     stopped = stopped_source and spec.get("stop") is True
+    mount = spec.get("volume") or {}
+    claim = mount.get("persistent") or {}
     if not retained(row):
         # Ephemeral workloads have no disk identity. Never reuse a disk-backed
         # worker object as an ephemeral instance, including on a name collision.
-        return not actual and (
-            stopped or "image" not in spec or spec["image"] == row.spec.image
+        return (
+            not actual
+            and not claim
+            and (stopped or "image" not in spec or spec["image"] == row.spec.image)
         )
     if label != str(row.id) or metadata.get("name") != row.name:
+        return False
+    volume = row.spec.volume
+    reference = volume and (volume.persistent or volume.persistent_template)
+    if (
+        not reference
+        or claim.get("name") != reference.name
+        or spec.get("volumeMount", "/workspace") != row.spec.volume_mount
+    ):
         return False
     if not stopped or row.system_disk_origin:
         if spec.get("image") != row.spec.image:
             return False
-    if stopped and not actual and not row.system_disk_origin:
+    # Upgrades backfill IDs on the server. Allow the first stop of an
+    # exact pre-upgrade worker object, never its adoption on create.
+    if (
+        stopped_source
+        and (stopped or row.is_stopping() or row.is_deleting())
+        and not actual
+        and not row.system_disk_origin
+    ):
         return True
     if stopped:
         expected.pop("GPUSTACK_RUN_ID")

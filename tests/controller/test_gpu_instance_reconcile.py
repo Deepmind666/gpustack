@@ -525,7 +525,7 @@ async def test_deleting_tears_down_and_requeues_while_cr_present(engine, control
 
     await controller._reconcile_instance(1, {})
 
-    ops.delete_instance.assert_awaited_once_with("gi-1")
+    ops.delete_instance.assert_awaited_once_with("gi-1", uid=None)
     ops.delete_ssh_public_key.assert_awaited_once_with("gi-1")
     assert _requeued(controller) == 1
     assert (await _get(engine)) is not None  # row not yet deleted
