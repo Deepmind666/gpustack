@@ -31,10 +31,12 @@ Route → target phase:
 """
 
 from contextlib import asynccontextmanager
+from decimal import DecimalException, Inexact, localcontext
 from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header
+from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -659,6 +661,19 @@ def _build_create_source(
     return source
 
 
+def _same_capacity(original: str, requested: str) -> bool:
+    """Compare Kubernetes quantities without rounding either value to bytes."""
+    try:
+        with localcontext() as ctx:
+            # The largest binary suffix (Ei) can add 19 significant digits.
+            ctx.prec = max(len(original), len(requested)) + 19
+            ctx.traps[Inexact] = True
+            size = parse_quantity(original)
+            return size.is_finite() and size > 0 and size == parse_quantity(requested)
+    except (DecimalException, ValueError):
+        return False
+
+
 async def _validate_volume_edit(
     session: AsyncSession, instance: GPUInstance, spec: GPUInstanceSpec
 ):
@@ -672,8 +687,8 @@ async def _validate_volume_edit(
         )
     if requested == original:
         return
-    # A capacity edit keeps the same ephemeral storage kind. Exclude mixed
-    # selections without running the create path, which can provision a PV.
+    # The Operator keeps spec.volume immutable even while stopped. Accept
+    # equivalent units but always replay the Worker's original quantity.
     if (
         volume_id is None
         and original
@@ -682,6 +697,13 @@ async def _validate_volume_edit(
         and requested.ephemeral
         and requested == GPUInstanceVolume(ephemeral=requested.ephemeral)
     ):
+        if not _same_capacity(
+            original.ephemeral.capacity, requested.ephemeral.capacity
+        ):
+            raise InvalidException(
+                message="Cannot change an existing ephemeral volume capacity"
+            )
+        requested.ephemeral.capacity = original.ephemeral.capacity
         return
     # An old template can be retained as a direct reference. A different
     # volume reusing its name must never replace the original database row.

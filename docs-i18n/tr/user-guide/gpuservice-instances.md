@@ -237,4 +237,6 @@ Geçici disklerde Worker, çalıştırma kimliğini `gpustack.ai/run-id` etiketi
 
 Durdurulan örnek ilk birimini korur. `spec.volume` için başka bir kalıcı birim seçerseniz veya geçici ve kalıcı depolama arasında geçiş yaparsanız yeni birim oluşturulmadan 422 yanıtı döner. Normal bir örneğin imajını değiştirebilir veya eski şablonu aynı birime doğrudan başvuruya dönüştürebilirsiniz.
 
+Durdurduktan sonra geçici birimin bağlama yolunu değiştirebilirsiniz. Kapasite değişikliği 422 yanıtı verir. `spec.volume.ephemeral.capacity` alanı farklı birimlerde eşdeğer değerleri kabul eder. `2Gi` kapasiteli bir birim için `2048Mi` girerseniz sunucu ilk değeri korur.
+
 Durdurma veya silme isteği 409 döndürürse `details.code` alanını kontrol edin. `instance_run_mismatch` için örnek bilgilerini yenileyin ve işlemi yeniden onaylayın. `legacy_volume_release` için örneği silmeden önce yöneticiden ilk birimi korumasını isteyin. Her iki durumda da isteği otomatik olarak yinelemeyin.
