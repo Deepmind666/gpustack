@@ -358,7 +358,13 @@ async def test_personal_workspace_lifecycle(platform):
         for _ in range(2):
             await controller._reconcile_instance(ids[0], {})
 
-    await call(a, "PUT", instance + "/stop", 409)
+    missing = await call(a, "PUT", instance + "/stop", 409)
+    assert missing == {
+        "code": 409,
+        "reason": "Conflict",
+        "message": "Run changed or runId missing. Refresh before stopping.",
+        "details": {"code": "instance_run_mismatch"},
+    }
     stop = {"runId": before["runId"]}
     await call(a, "PUT", instance + "/stop", 202, json=stop)
     await settle()
@@ -383,7 +389,8 @@ async def test_personal_workspace_lifecycle(platform):
     assert resumed["status"]["phase"] == "Ready", resumed
     assert resumed["environmentId"] == before["environmentId"]
     assert resumed["runId"] != before["runId"]
-    await call(a, "PUT", instance + "/stop", 409, json=stop)
+    stale = await call(a, "PUT", instance + "/stop", 409, json=stop)
+    assert stale == missing
     await settle()
     assert (await call(a, "GET", instance))["status"]["phase"] == "Ready"
     assert not rows[ns, "instances", "train"]["spec"]["stop"]
@@ -624,8 +631,10 @@ async def test_binding_survives_disabled_policy(platform, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("release", [False, True])
-async def test_reopen_legacy_preserves_claim(platform, release):
+@pytest.mark.parametrize(
+    "release, delete", [(False, False), (True, False), (True, True)]
+)
+async def test_reopen_legacy_preserves_claim(platform, release, delete):
     ((a, alice), _), rows, _ = platform
     proof = await prepare(a, alice, rows)
     inst = await call(a, "POST", INSTANCES, json=CREATE)
@@ -661,10 +670,24 @@ async def test_reopen_legacy_preserves_claim(platform, release):
     for _ in range(2):
         await controller._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    ns = f"gpustack-user-{alice}"
     if release:
         await call(a, "PUT", url + "/start", 422)
+        conflict = await call(a, "DELETE", url, 409, headers=delete_headers(inst))
+        assert conflict == {
+            "code": 409,
+            "reason": "Conflict",
+            "message": "Retain the legacy volume before deletion (releaseWithInstance)",
+            "details": {"code": "legacy_volume_release"},
+        }
         await call(a, "PUT", url, json={"spec": inst["spec"]})
-    ns = f"gpustack-user-{alice}"
+    if delete:
+        await call(a, "DELETE", url, 202, headers=delete_headers(inst))
+        for _ in range(2):
+            await controller._reconcile_instance(inst["id"], {})
+        await call(a, "GET", url, 404)
+        assert rows[ns, CLAIMS, proof.volume_name]["metadata"]["uid"] == proof.pvc_uid
+        return
     meta = rows[ns, CLAIMS, proof.volume_name]["metadata"]
     meta["uid"] = str(uuid4())
     await call(a, "PUT", url + "/start", 409)
@@ -886,7 +909,13 @@ async def test_delete_requires_current_quoted_run(platform, monkeypatch, persist
         {"If-Match": current["If-Match"] + ", " + delete_headers(old)["If-Match"]},
         [("If-Match", current["If-Match"])] * 2,
     ):
-        await call(a, "DELETE", url, 409, headers=headers)
+        conflict = await call(a, "DELETE", url, 409, headers=headers)
+        assert conflict == {
+            "code": 409,
+            "reason": "Conflict",
+            "message": "If-Match must contain the current quoted runId. Refresh before deleting.",
+            "details": {"code": "instance_run_mismatch"},
+        }
     await reconcile()
     assert worker()["status"]["phase"] == "Ready"
     await call(a, "DELETE", url, 202, headers=current)
@@ -953,3 +982,47 @@ async def test_unmanaged_mount_edit_cannot_strand_instance(platform, monkeypatch
     await call(a, "DELETE", url, 202, headers=delete_headers(run))
     await reconcile(2)
     await call(a, "GET", url, 404)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "persistent, target", [(False, True), (True, True), (True, False)]
+)
+async def test_unmanaged_volume_replacement(platform, monkeypatch, persistent, target):
+    a, _, old, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=persistent
+    )
+    new_volume = (
+        {
+            "persistentTemplate": {
+                "name": "replacement",
+                "spec": {"type": "cephfs-nfs"},
+                "releaseWithInstance": False,
+            }
+        }
+        if target
+        else {"ephemeral": {"capacity": "2Gi"}}
+    )
+
+    async def claims():
+        return {v["id"]: v["name"] for v in (await call(a, "GET", VOLUMES))["items"]}
+
+    before = await claims()
+    original_worker = deepcopy(worker())
+    await call(a, "PUT", url, 422, json={"spec": {**old["spec"], "volume": new_volume}})
+    assert await claims() == before
+    assert worker() == original_worker
+    assert (await call(a, "GET", url))["spec"] == old["spec"]
+
+    # The original mount and unrelated edits still work after the refusal.
+    image = "registry.example/test:2"
+    await call(a, "PUT", url, json={"spec": {**old["spec"], "image": image}})
+    run = await call(a, "PUT", url + "/start", 202)
+    await reconcile(3)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    assert worker()["spec"]["image"] == image
+    assert worker()["spec"]["volume"] == original_worker["spec"]["volume"]
+    await call(a, "DELETE", url, 202, headers=delete_headers(run))
+    await reconcile(3)
+    await call(a, "GET", url, 404)
+    assert await claims() == before
