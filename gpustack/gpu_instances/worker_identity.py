@@ -14,10 +14,6 @@ def matches(row: GPUInstance, obj: dict, *, stopped_source=False) -> bool:
     spec = obj.get("spec") or {}
     if label is not None and label != str(row.id):
         return False
-    if not retained(row):
-        return True
-    if label != str(row.id) or metadata.get("name") != row.name:
-        return False
     expected = {
         "GPUSTACK_ENVIRONMENT_ID": row.environment_id,
         "GPUSTACK_SYSTEM_DISK_ORIGIN": row.system_disk_origin,
@@ -31,6 +27,14 @@ def matches(row: GPUInstance, obj: dict, *, stopped_source=False) -> bool:
                 return False
             actual[key] = item.get("value")
     stopped = stopped_source and spec.get("stop") is True
+    if not retained(row):
+        # Ephemeral workloads have no disk identity. Never reuse a disk-backed
+        # worker object as an ephemeral instance, including on a name collision.
+        return not actual and (
+            stopped or "image" not in spec or spec["image"] == row.spec.image
+        )
+    if label != str(row.id) or metadata.get("name") != row.name:
+        return False
     if not stopped or row.system_disk_origin:
         if spec.get("image") != row.spec.image:
             return False

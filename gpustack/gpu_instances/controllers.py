@@ -907,6 +907,10 @@ class GPUInstanceController:
         effect on resume.
         """
         read = await ops.read_instance(fresh.name)
+        run = fresh.run_id
+        await session.refresh(fresh, with_for_update=True)
+        if not fresh.is_starting() or fresh.run_id != run:
+            return
         if read is None:
             # No CR (a Stopped row whose CR was removed, or a retry before the
             # initial create) — rebuild from scratch, then re-observe.
@@ -987,23 +991,23 @@ class GPUInstanceController:
             # Worker confirmed Stopped — write the merged status through.
             await self._db_update_instance_status(session, fresh, read)
             return
-        if worker_phase != self.PHASE_STOPPING:
-            # Worker has not begun stopping yet — (re)issue the stop patch.
-            try:
-                await ops.stop_instance(
-                    fresh.name,
-                    resource_version=read.get("metadata", {}).get("resourceVersion"),
-                )
-            except Exception:
-                logger.exception(
-                    f"Failed to stop worker-side instance for {fresh.name}"
-                )
-                await self._write_phase_message(
-                    session,
-                    fresh,
-                    "Failed to stop worker-side instance, will retry",
-                )
-                raise
+        if worker_phase == self.PHASE_STOPPING:
+            await self._db_update_instance_status(session, fresh, read)
+            return
+        # Worker has not begun stopping yet — (re)issue the stop patch.
+        try:
+            await ops.stop_instance(
+                fresh.name,
+                resource_version=read.get("metadata", {}).get("resourceVersion"),
+            )
+        except Exception:
+            logger.exception(f"Failed to stop worker-side instance for {fresh.name}")
+            await self._write_phase_message(
+                session,
+                fresh,
+                "Failed to stop worker-side instance, will retry",
+            )
+            raise
         # Still stopping — hold the phase and re-observe.
         self._requeue_after(fresh, self._transitioning_interval)
 
@@ -1198,9 +1202,8 @@ class GPUInstanceController:
     ):
         """Keep the row in Deleting while its cluster cannot be reached.
 
-        The hold is clocked on the row itself, so the wait is bounded and an
-        unrelated write to the row cannot restart it. Past the bound the row is
-        released — see ``_give_up_deleting_unreachable``.
+        The timeout only releases ephemeral rows. A persistent workspace or
+        private disk keeps the name reserved until cleanup is confirmed.
 
         What this guarantees is that the row waits instead of failing: an
         unreachable cluster is an expected wait, and retrying it as a fault

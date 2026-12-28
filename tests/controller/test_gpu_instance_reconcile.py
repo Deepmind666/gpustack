@@ -446,6 +446,18 @@ async def test_stopping_issues_stop_until_worker_stops(engine, controller):
 
 
 @pytest.mark.asyncio
+async def test_stopping_reports_blocked_disk_save(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.STOPPING)
+    read = _read(GPUInstancePhase.STOPPING, phaseMessage="disk save blocked")
+    ops = _with_ops(controller, FakeOps(read_return=read))
+    await controller._reconcile_instance(1, {})
+    ops.stop_instance.assert_not_awaited()
+    status = (await _get(engine)).status
+    assert status.phase == GPUInstancePhase.STOPPING
+    assert status.phase_message == "disk save blocked"
+
+
+@pytest.mark.asyncio
 async def test_stopping_settles_when_worker_reports_stopped(engine, controller):
     await _seed(engine, phase=GPUInstancePhase.STOPPING)
     ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))

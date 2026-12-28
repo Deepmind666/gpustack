@@ -247,7 +247,8 @@ async def test_deactivate_instance_type_passthrough_none(monkeypatch, ops):
 async def test_start_instance_patches_stop_false(monkeypatch, ops):
     captured = {}
 
-    async def fake_patch(spec, name, body_spec):
+    async def fake_patch(spec, name, body_spec, *, resource_version):
+        captured["version"] = resource_version
         captured["spec"] = spec
         captured["name"] = name
         captured["body_spec"] = body_spec
@@ -255,7 +256,8 @@ async def test_start_instance_patches_stop_false(monkeypatch, ops):
 
     monkeypatch.setattr(ops, "_patch_spec", fake_patch)
 
-    await ops.start_instance("inst-1")
+    await ops.start_instance("inst-1", resource_version="42")
+    assert captured["version"] == "42"
 
     assert captured["spec"] is _INSTANCE
     assert captured["name"] == "inst-1"
@@ -266,7 +268,8 @@ async def test_start_instance_patches_stop_false(monkeypatch, ops):
 async def test_start_instance_merges_spec_with_stop_false(monkeypatch, ops):
     captured = {}
 
-    async def fake_patch(spec, name, body_spec):
+    async def fake_patch(spec, name, body_spec, *, resource_version):
+        captured["version"] = resource_version
         captured["body_spec"] = body_spec
         return {"ok": True}
 
@@ -274,6 +277,7 @@ async def test_start_instance_merges_spec_with_stop_false(monkeypatch, ops):
 
     await ops.start_instance("inst-1", spec={"foo": "bar"})
 
+    assert captured["version"] is None
     # Spec is re-applied on resume, with stop explicitly false (not removed).
     assert captured["body_spec"] == {"foo": "bar", "stop": False}
 
