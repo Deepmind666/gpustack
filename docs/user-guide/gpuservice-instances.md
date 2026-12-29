@@ -257,6 +257,11 @@ storage returns HTTP 422 before a new volume is created. You can still edit
 the image on an ordinary instance or convert a legacy template into a direct
 reference to the same volume.
 
+You can change the mount path of a stopped ephemeral volume. Changing its
+capacity returns HTTP 422. For `spec.volume.ephemeral.capacity`, equivalent
+units are accepted. If you enter `2048Mi` for an existing `2Gi` volume, the
+server keeps the original value.
+
 For HTTP 409 on stop or deletion, check `details.code` before acting.
 With `instance_run_mismatch`, refresh the instance and ask for confirmation
 again. With `legacy_volume_release`, contact the administrator to retain the

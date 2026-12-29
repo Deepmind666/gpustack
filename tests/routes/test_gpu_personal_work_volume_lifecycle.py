@@ -1046,3 +1046,33 @@ async def test_unmanaged_volume_replacement(platform, monkeypatch, persistent, t
     await reconcile(3)
     await call(a, "GET", url, 404)
     assert await claims() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ({"volume": {"ephemeral": {"capacity": "3Gi"}}}, 422),
+        ({"volume": {"ephemeral": {"capacity": "2048Mi"}}}, 200),
+        ({"image": "registry.example/test:2"}, 200),
+        ({"volumeMount": "/mydir"}, 200),
+    ],
+    ids=["resize", "equivalent", "image", "mount"],
+)
+async def test_stopped_ephemeral_capacity(platform, monkeypatch, change, expected):
+    client, _, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    spec = {**old["spec"], **change}
+    await call(client, "PUT", url, expected, json={"spec": spec})
+    # Rejected and equivalent quantities both leave the original units intact.
+    stored = (await call(client, "GET", url))["spec"]
+    assert stored == {**spec, "volume": old["spec"]["volume"]}
+
+    run = await call(client, "PUT", url + "/start", 202)
+    await reconcile(3)
+    assert (await call(client, "GET", url))["status"]["phase"] == "Ready"
+    assert worker()["spec"]["volume"] == {"ephemeral": {"capacity": "2Gi"}}
+    assert worker()["spec"]["volumeMount"] == spec["volumeMount"]
+    assert worker()["spec"]["image"] == spec["image"]
+    await call(client, "DELETE", url, 202, headers=delete_headers(run))
+    await reconcile(3)
+    await call(client, "GET", url, 404)
