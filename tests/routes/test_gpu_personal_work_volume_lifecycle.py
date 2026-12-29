@@ -905,6 +905,33 @@ async def unmanaged(platform, monkeypatch, *, persistent=False):
 
 
 @pytest.mark.asyncio
+async def test_restart_requires_the_confirmed_stopped_run_when_supplied(
+    platform, monkeypatch
+):
+    a, b, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    # Legacy clients may restart without a request body.
+    newer = await call(a, "PUT", url + "/start", 202)
+    await reconcile(2)
+    expected = {"runId": newer["runId"]}
+    await call(a, "PUT", url + "/stop", 202, json=expected)
+    await reconcile(2)
+    stopped = await call(a, "GET", url)
+    assert stopped["status"]["phase"] == "Stopped"
+    stopped_worker = deepcopy(worker())
+
+    await call(b, "PUT", url + "/start", 403, json=expected)
+    conflict = await call(a, "PUT", url + "/start", 409, json={"runId": old["runId"]})
+    assert conflict["details"] == {"code": "instance_run_mismatch"}
+    assert await call(a, "GET", url) == stopped
+    assert worker() == stopped_worker
+
+    started = await call(a, "PUT", url + "/start", 202, json=expected)
+    assert started["runId"] != newer["runId"]
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("persistent", [False, True])
 async def test_delete_requires_current_quoted_run(platform, monkeypatch, persistent):
     a, b, old, url, reconcile, worker = await unmanaged(
