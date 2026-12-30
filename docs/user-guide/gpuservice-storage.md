@@ -70,6 +70,37 @@ claim UID before adoption. It leaves unselected volumes and instances in
 place. Remove the file after verifying the binding. Missing claims for
 existing volumes require operator investigation.
 
+### Automatic quota requests for new workspaces
+
+To request storage-side setup, set `GPUSTACK_PERSONAL_WORK_REQUEST_DIR` on
+every server to a dedicated absolute path outside the evidence directory
+and all user mounts. Keep the directories separate, with neither inside
+the other. Create the request directory first, owned by the server user
+with mode `0700`. Use a durable filesystem that supports hard links and
+directory sync. Give the storage administrator's consumer read access.
+Keep evidence read-only for the server. Leaving the variable unset keeps
+the manual workflow.
+
+Only volumes newly allocated by the controller with this option enabled
+qualify. Complete existing pending jobs before enabling it. The controller
+records the UID returned by a successful new claim creation, then waits for
+an available claim with that UID, the expected capacity and access mode,
+and the bound volume name `pvc-<uid>`. A name conflict, a lost create
+response followed by a conflict, or a changed UID needs administrator
+inspection. Existing volumes, including explicit choices, keep their
+manual enrollment process.
+
+The controller publishes `<cluster_id>-<owner_principal_id>-<volume_id>.json`
+atomically. The object has the six choice fields plus `limit_bytes`,
+`nfs_server`, `nfs_share`, `nfs_subdirectory`, and `requested_at` (Unix
+seconds). The subdirectory includes the owner and the literal placeholder
+`${pvc.metadata.name}`. Failed writes leave the volume pending for retry.
+Conflicting files are never replaced. The consumer must durably retain
+enrollment by volume and UID, handle duplicate deliveries, independently
+verify the storage mapping, and refresh evidence. Once recorded as ready,
+the controller stops issuing requests for that volume. Launch still
+requires fresh evidence.
+
 ### Readiness before launch
 
 `GET /v2/personal-work-volumes/{cluster_id}/readiness` requires a personal
@@ -118,8 +149,8 @@ for existing SSH sessions must be handled separately during offboarding.
 
 Leave `GPUSTACK_SYSTEM_DISK_ENABLED` unset until the operator and node
 runtime support persistent system disks and their deletion. The server
-only supplies trusted launch identities. It cannot save or restore a
-filesystem by itself. Apply migration `d88e5f7102a9` before deploying the
+checks admission and supplies trusted launch identities. The runtime
+saves and restores the filesystem. Apply migration `d88e5f7102a9` before deploying the
 new server. Configure the same policy on every server replica.
 
 Set `GPUSTACK_SYSTEM_DISK_ENABLED=true` to enroll new instances when the
@@ -141,5 +172,21 @@ enrolled instances remain.
 A compatible runtime keeps per-instance changes relative to the pinned
 image. Removing the instance discards those changes. Keep files needed
 after deletion in the separate personal workspace at `/workspace`.
-The server sets no fixed system disk quota. The personal workspace limit
-applies only to the personal volume.
+The server allows two enrolled instances per personal account per cluster.
+Stopped instances keep their slots until deletion completes. Restarting
+an existing instance reuses its slot. Configure the Operator to request a
+50 GiB system volume and enforce two volumes totaling at most 100 GiB per
+personal namespace in the cluster. Storage must enforce actual capacity.
+The personal workspace has a separate limit. Omit
+`spec.resources.localStorage` for enrolled instances. The server ignores
+requests to change node-local storage and preserves legacy allocations.
+
+Readiness reports `system_disk_persistent` and `system_disk_creation_paused`.
+Keep the policy enabled and set `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` to
+pause creation while allowing restarts. Creation returns HTTP 409 with
+`details.code` set to `system_disk_creation_paused` during a pause or
+`system_disk_limit_exceeded` at capacity. Clients may send a single
+`X-Expected-System-Disk` header on creation with `persistent` or `temporary`
+from the displayed policy. A mismatch returns HTTP 409 with
+`system_disk_policy_changed`. Refresh readiness and ask for confirmation
+again before retrying.

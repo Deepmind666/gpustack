@@ -32,7 +32,7 @@ Route → target phase:
 
 from contextlib import asynccontextmanager
 from decimal import DecimalException, Inexact, localcontext
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Annotated, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header, Request
@@ -186,6 +186,9 @@ async def create_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     create_obj: GPUInstanceCreate,
+    expected_disk: Annotated[
+        Optional[List[str]], Header(alias="X-Expected-System-Disk")
+    ] = None,
 ):
     if create_obj.cluster_id is None:
         raise InvalidException(message="cluster_id is required")
@@ -216,7 +219,7 @@ async def create_gpu_instance(
         assert_cluster_gpu_service(cluster)
 
     persistent_volume_id, persistent_disk = await _validate_create_obj(
-        session, ctx, create_obj
+        session, ctx, create_obj, expected_disk
     )
 
     type_snapshot = await _resolve_type_snapshot(
@@ -442,6 +445,7 @@ async def _validate_create_obj(
     session: AsyncSession,
     ctx: TenantContext,
     create_obj: GPUInstanceCreate,
+    expected_disk: Optional[List[str]] = None,
 ) -> Tuple[Optional[int], bool]:
     """Enforce create-time invariants that aren't expressible in the schema.
 
@@ -454,10 +458,24 @@ async def _validate_create_obj(
 
     validate_k8s_object_name(create_obj.name)
     managed_id = await enforce(session, ctx, create_obj, create=True)
+    persist = managed_id is not None and system_disk.enabled()
+    if expected_disk is not None and expected_disk != [
+        "persistent" if persist else "temporary"
+    ]:
+        raise ConflictException(
+            message="System disk policy changed. Review storage before creating.",
+            details={"code": "system_disk_policy_changed"},
+        )
     if managed_id is not None:
-        persist = system_disk.enabled()
         if persist:
             system_disk.validate_base(create_obj.spec)
+            system_disk.platform_storage(create_obj.spec)
+            await system_disk.admit_new(
+                session,
+                create_obj.owner_principal_id,
+                create_obj.cluster_id,
+                managed_id,
+            )
         return managed_id, persist
 
     volume_id = await _resolve_volume(

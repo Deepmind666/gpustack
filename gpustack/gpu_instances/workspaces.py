@@ -6,7 +6,11 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
+from typing import Optional
+from uuid import UUID, uuid4
 
+from kubernetes.utils.quantity import parse_quantity
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from gpustack.api.tenant import personal_cluster_ids
@@ -26,10 +30,12 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume as Volume,
     GPUInstancePersistentVolumeSpec as Spec,
     GPUInstancePersistentVolumeStatus as Status,
+    GPUInstancePersistentVolumeStoredStatus as StoredStatus,
     PersonalVolumeBinding as Binding,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server.db import async_session
+from gpustack.utils.path_security import resolve_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +46,7 @@ class Policy:
     type_id: int
     limit: int
     directory: Path
+    request_dir: Optional[Path] = None
 
 
 def configured():
@@ -47,11 +54,13 @@ def configured():
     prefix = "GPUSTACK_PERSONAL_WORK_"
     if not any(key.startswith(prefix) for key in os.environ):
         return None
+    request_dir = os.getenv(prefix + "REQUEST_DIR")
     policy = Policy(
         int(os.getenv(prefix + "CLUSTER_ID", "0")),
         int(os.getenv(prefix + "TYPE_ID", "0")),
         int(os.getenv(prefix + "LIMIT_BYTES", "300000000000")),
         Path(os.getenv(prefix + "EVIDENCE_DIR", "")),
+        Path(request_dir) if request_dir is not None else None,
     )
     if (
         min(policy.cluster_id, policy.type_id, policy.limit) < 1
@@ -59,6 +68,15 @@ def configured():
         or policy.limit >= 2**53
     ):
         raise ValueError("Invalid personal workspace configuration")
+    if policy.request_dir is not None:
+        requests = resolve_safe_path(policy.request_dir)
+        evidence = resolve_safe_path(policy.directory)
+        if (
+            requests != policy.request_dir
+            or requests.is_relative_to(evidence)
+            or evidence.is_relative_to(requests)
+        ):
+            raise ValueError("Use a separate absolute quota request directory")
     return policy
 
 
@@ -73,23 +91,23 @@ class Choice(BaseModel):
     volume_type_id: int
     pvc_uid: str
 
+    @staticmethod
+    def _trusted(info):
+        return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+
     @classmethod
     def load(cls, path):
-        # Both directories and evidence are installed by the operator.
         # Check the descriptors actually read, including after atomic replacement.
-        def trusted(info):
-            return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
-
         flags = os.O_RDONLY | os.O_NOFOLLOW
         try:
             folder = os.open(path.parent, flags | os.O_DIRECTORY)
             try:
-                if not trusted(os.fstat(folder)):
+                if not cls._trusted(os.fstat(folder)):
                     return None
                 fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=folder)
                 try:
                     info = os.fstat(fd)
-                    if not trusted(info) or not stat.S_ISREG(info.st_mode):
+                    if not cls._trusted(info) or not stat.S_ISREG(info.st_mode):
                         return None
                     data = os.read(fd, 4097)
                     if len(data) > 4096 or len(data) != info.st_size:
@@ -112,6 +130,52 @@ class Choice(BaseModel):
             and bool(uid)
             and self.pvc_uid == uid
         )
+
+
+class QuotaRequest(Choice):
+    """An enrollment request for the storage administrator, never launch evidence."""
+
+    limit_bytes: int
+    nfs_server: str
+    nfs_share: str
+    nfs_subdirectory: str
+    requested_at: int
+
+    def publish(self, directory: Path) -> None:
+        name = f"{self.cluster_id}-{self.owner_principal_id}-{self.volume_id}.json"
+        data = self.model_dump_json().encode()
+        if len(data) > 4096 or resolve_safe_path(directory) != directory:
+            raise ValueError("Invalid quota request or directory")
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not self._trusted(os.fstat(folder)):
+                raise ValueError("Untrusted quota request directory")
+            tmp = f".{uuid4().hex}.tmp"
+            fd = os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640, dir_fd=folder
+            )
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                try:
+                    os.link(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
+                except FileExistsError:
+                    # Recovery after the publish succeeded but the SQL commit failed.
+                    prior = self.load(directory / name)
+                    if (
+                        not prior
+                        or not 0 < prior.requested_at <= self.requested_at
+                        or prior
+                        != self.model_copy(update={"requested_at": prior.requested_at})
+                    ):
+                        raise ValueError("Conflicting quota request") from None
+            finally:
+                os.unlink(tmp, dir_fd=folder)
+            os.fsync(folder)
+        finally:
+            os.close(folder)
 
 
 async def reserve_on_signup(session, user):
@@ -146,8 +210,7 @@ async def storage_for(session, policy):
     return cluster, storage
 
 
-async def inspect_claim(ops, pv, storage, create=False):
-    """Read through the worker API. Only a new pending job may create a claim."""
+async def _claim_spec(ops, pv, storage, create):
     if pv.spec.type_ != storage.name or pv.persistent_volume_type_id != storage.id:
         return None
     owner = f"user-{pv.owner_principal_id}"
@@ -170,22 +233,27 @@ async def inspect_claim(ops, pv, storage, create=False):
         )
     ):
         return None
+    return {
+        **spec_persistent_volume(pv),
+        "type": name,
+        "accessMode": "ReadWriteMany",
+    }
+
+
+async def inspect_claim(ops, pv, storage, create=False):
+    """Read through the worker API. Only a new pending job may create a claim."""
+    spec = await _claim_spec(ops, pv, storage, create)
+    if not spec:
+        return None
     if create:
-        await ops.create_persistent_volume(
-            name=pv.name,
-            spec={
-                **spec_persistent_volume(pv),
-                "type": name,
-                "accessMode": "ReadWriteMany",
-            },
-        )
+        await ops.create_persistent_volume(name=pv.name, spec=spec)
     claim = await ops.read_persistent_volume(pv.name) or {}
     meta = claim.get("metadata", {})
     if (
         meta.get("name") == pv.name
-        and meta.get("namespace") == get_namespace_name(owner)
+        and meta.get("namespace") == get_namespace_name(f"user-{pv.owner_principal_id}")
         and not meta.get("deletionTimestamp")
-        and claim.get("spec", {}).get("type") == name
+        and claim.get("spec", {}).get("type") == spec["type"]
         and claim.get("status", {}).get("phase") == "Available"
         and meta.get("uid")
     ):
@@ -240,13 +308,95 @@ async def _allocate(session, owner, policy, storage):
             creator_id=owner,
             persistent_volume_type_id=storage.id,
             spec=Spec(type_=storage.name, capacity=str(policy.limit)),
-            status=Status(phase="Pending"),
+            status=StoredStatus(
+                phase="Pending",
+                quota_cluster_id=cid if policy.request_dir else None,
+            ),
         ),
         auto_commit=False,
     )
     slot.persistent_volume_id = pv.id
     await session.commit()
     return pv, None
+
+
+def _quota_uid(claim, pv, policy):
+    """Check the worker identity both on strict creation and on the bound claim."""
+    meta = claim.get("metadata") or {}
+    spec = claim.get("spec") or {}
+    uid = meta.get("uid")
+    owner = f"user-{pv.owner_principal_id}"
+    if (
+        meta.get("name") != pv.name
+        or meta.get("namespace") != get_namespace_name(owner)
+        or meta.get("deletionTimestamp")
+        or not isinstance(uid, str)
+        or not UUID(uid).int
+        or str(UUID(uid)) != uid
+        or spec.get("type") != get_persistent_volume_type_name(pv.spec.type_, owner)
+        or spec.get("accessMode") != "ReadWriteMany"
+        or parse_quantity(spec.get("capacity")) != policy.limit
+    ):
+        raise ValueError("Unexpected personal claim")
+    return uid
+
+
+async def _request_quota(session, ops, owner, policy, pv, storage):
+    status = pv.status
+    if (
+        not policy.request_dir
+        or not isinstance(status, StoredStatus)
+        or status.quota_cluster_id != policy.cluster_id
+        or pv.name != f"kb310-c{policy.cluster_id}-u{owner}"
+        or pv.creator_id != owner
+        or pv.owner_principal_id != owner
+        or pv.spec.capacity != str(policy.limit)
+    ):
+        return False
+    if not status.quota_pvc_uid:
+        spec = await _claim_spec(ops, pv, storage, True)
+        if not spec:
+            return False
+        # A conflicting claim or lost create response needs manual inspection.
+        created = await ops.create_persistent_volume(
+            name=pv.name, spec=spec, ignore_existed=False
+        )
+        uid = _quota_uid(created, pv, policy)
+        status = status.model_copy(update={"quota_pvc_uid": uid})
+        await pv.update(session, {"status": status})
+
+    claim = await inspect_claim(ops, pv, storage)
+    if not claim:
+        return False
+    uid = _quota_uid(claim, pv, policy)
+    bound = claim["status"].get("volume") or {}
+    if uid != status.quota_pvc_uid or bound.get("name") != f"pvc-{uid}":
+        return False
+    # Both allocation and UID recording commit before the worker read.
+    slot = await session.get(
+        Binding,
+        (owner, policy.cluster_id),
+        populate_existing=True,
+        with_for_update=True,
+    )
+    if not slot or slot.persistent_volume_id != pv.id:
+        return False
+    nfs = spec_persistent_volume_type(storage, f"user-{owner}")["nfs"]
+    request = QuotaRequest(
+        cluster_id=policy.cluster_id,
+        owner_principal_id=owner,
+        volume_id=pv.id,
+        volume_name=pv.name,
+        volume_type_id=policy.type_id,
+        pvc_uid=uid,
+        limit_bytes=policy.limit,
+        nfs_server=nfs["server"],
+        nfs_share=nfs["share"],
+        nfs_subdirectory=nfs["subDirectory"],
+        requested_at=int(time()),
+    )
+    request.publish(policy.request_dir)
+    return True
 
 
 async def provision(session, owner, policy, port):
@@ -259,6 +409,12 @@ async def provision(session, owner, policy, port):
     if not pv or pv.deleted_at or pv.is_deleting():
         return
     async with client(port, cluster, owner) as ops:
+        if not choice and (
+            policy.request_dir or getattr(pv.status, "quota_cluster_id", None)
+        ):
+            if await _request_quota(session, ops, owner, policy, pv, storage):
+                await pv.update(session, {"status": Status(phase="Ready")})
+            return
         claim = await inspect_claim(ops, pv, storage, create=choice is None)
     if not claim:
         return
