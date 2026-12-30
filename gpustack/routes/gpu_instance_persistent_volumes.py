@@ -22,7 +22,6 @@ from gpustack.api.tenant import (
 )
 from sqlmodel import select
 from gpustack.gpu_instances import validate_k8s_object_name
-from gpustack.gpu_instances.work_volume_retention import is_bound, is_personal_candidate
 
 from gpustack.schemas import (
     GPUInstance,
@@ -39,6 +38,7 @@ from gpustack.schemas import (
 from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeAttachment,
 )
+from gpustack.gpu_instances.workspace_retention import managed_type, protected
 from gpustack.schemas.gpu_instances import GPUInstancePhase
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.bus import EventType
@@ -146,6 +146,12 @@ async def create_gpu_instance_persistent_volume(
     )
 
     persistent_volume_type_id = await _validate_create_obj(session, ctx, create_obj)
+    if await managed_type(
+        session, create_obj.owner_principal_id, persistent_volume_type_id
+    ):
+        raise ConflictException(
+            message="Personal workspaces are provisioned automatically"
+        )
 
     existed = await GPUInstancePersistentVolume.exist_by_fields(
         session=session,
@@ -221,15 +227,9 @@ async def delete_gpu_instance_persistent_volume(
         ctx,
     )
 
-    if await is_bound(session, ret.id):
+    if await protected(session, ret, lock=True):
         raise ConflictException(
-            message="Personal work volume is reserved",
-            details={"code": "work_volume_bound"},
-        )
-    if await is_personal_candidate(session, ret):
-        raise ConflictException(
-            message="Review personal storage before removing a candidate volume",
-            details={"code": "work_volume_review"},
+            message="Personal workspaces cannot be deleted individually"
         )
     await _ensure_delete_not_blocked(session, ret)
 

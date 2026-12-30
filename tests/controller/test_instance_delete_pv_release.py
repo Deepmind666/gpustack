@@ -27,9 +27,8 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceStatus,
     GPUInstanceVolume,
 )
-from gpustack.schemas.principals import Principal
-from gpustack.schemas.gpu_instance_persistent_volumes import PersonalVolumeBinding
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
@@ -42,7 +41,6 @@ async def engine():
     async with e.begin() as conn:
         await conn.run_sync(GPUInstancePersistentVolume.__table__.create)
         await conn.run_sync(PersonalVolumeBinding.__table__.create)
-        await conn.run_sync(Principal.__table__.create)
     yield e
     await e.dispose()
 
@@ -171,31 +169,3 @@ async def test_release_is_idempotent_when_already_deleting(
         )
 
     assert calls == []  # already Deleting → no redundant write
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('registered', [False, True])
-async def test_queued_personal_release_preserves_the_actual_target(
-    engine, controller, monkeypatch, registered
-):
-    # A queued template can still resolve by name after losing its FK.
-    await _seed_pv(engine)
-    async with AsyncSession(engine, expire_on_commit=False) as s:
-        if registered:
-            s.add(
-                PersonalVolumeBinding(
-                    owner_principal_id=1, cluster_id=10, persistent_volume_id=1
-                )
-            )
-            await s.commit()
-            monkeypatch.setattr('gpustack.envs.PERSONAL_WORK_VOLUME_TYPES', {})
-        else:
-            monkeypatch.setattr('gpustack.envs.PERSONAL_WORK_VOLUME_TYPES', {10: 2})
-        await controller._release_template_persistent_volume(
-            s, _deleting_instance(_template_volume())
-        )
-        if registered:
-            await controller._release_persistent_volume(
-                s, owner_principal_id=1, name='pv-1'
-            )
-    assert (await _get_pv(engine)).status is None

@@ -1,8 +1,7 @@
 """GPU instance update route tests: ``_build_update_source`` gating + volume.
 
 ``display_name`` / ``description`` are metadata and editable from any phase;
-``spec`` is a full replacement editable only while Stopped, and a volume change
-re-resolves the ``persistent_volume_id`` FK (an unchanged volume keeps it).
+A stopped spec edit must preserve the identity of the mounted volume.
 Exercised directly over a real in-memory sqlite DB with a fake ``ctx``.
 """
 
@@ -32,11 +31,11 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceUpdate,
     GPUInstanceVolume,
 )
-from gpustack.schemas.gpu_instance_persistent_volumes import PersonalVolumeBinding
 from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
+    PersonalVolumeBinding,
 )
 from gpustack.schemas.gpu_instance_types import (
     GPUInstanceType,
@@ -198,23 +197,40 @@ async def test_spec_edit_stopped_unchanged_volume_keeps_fk(engine):
 
 
 @pytest.mark.asyncio
-async def test_spec_edit_stopped_swap_to_ephemeral_clears_fk(engine):
-    await _seed(
-        engine,
-        phase=GPUInstancePhase.STOPPED,
-        spec=_persistent_spec(),
-        persistent_volume_id=7,
-    )
-    row = await _row(engine)
+@pytest.mark.parametrize(
+    "capacity",
+    [
+        "20Gi",
+        "14Gi",
+        "16106127361",
+        "15.0000000000000000000000000000001Gi",
+        "NaN",
+        "invalid",
+    ],
+)
+async def test_spec_edit_stopped_rejects_ephemeral_resize(engine, capacity):
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    spec = _ephemeral_spec()
+    spec.volume.ephemeral.capacity = capacity
+    with pytest.raises(InvalidException):
+        await _build(engine, GPUInstanceUpdate(spec=spec), await _row(engine))
 
-    source = await _build(engine, GPUInstanceUpdate(spec=_ephemeral_spec()), row)
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", ["15360Mi", "16106127360", "1.610612736e10"])
+async def test_spec_edit_stopped_keeps_equivalent_ephemeral_quantity(engine, capacity):
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    spec = _ephemeral_spec(image="busybox:2")
+    spec.volume.ephemeral.capacity = capacity
+    source = await _build(engine, GPUInstanceUpdate(spec=spec), await _row(engine))
+    assert source["spec"].image == "busybox:2"
+    assert source["spec"].volume.ephemeral.capacity == "15Gi"
     assert source["persistent_volume_id"] is None
 
 
 @pytest.mark.asyncio
-async def test_spec_edit_stopped_swap_to_existing_pv_resolves_fk(engine):
-    await _seed(engine, phase=GPUInstancePhase.STOPPED)  # ephemeral, FK None
+@pytest.mark.parametrize("original_id", [4, 5])
+async def test_template_to_reference_requires_original_volume_id(engine, original_id):
     async with AsyncSession(engine, expire_on_commit=False) as s:
         s.add(
             GPUInstancePersistentVolume(
@@ -227,26 +243,30 @@ async def test_spec_edit_stopped_swap_to_existing_pv_resolves_fk(engine):
             )
         )
         await s.commit()
-    row = await _row(engine)
-
-    source = await _build(
-        engine, GPUInstanceUpdate(spec=_persistent_spec(name="pv-2")), row
+    spec = _persistent_spec()
+    spec.volume = GPUInstanceVolume(
+        persistent_template={"name": "pv-2", "spec": {"type": "pvt"}}
     )
-
-    assert source["persistent_volume_id"] == 5
+    await _seed(
+        engine,
+        phase=GPUInstancePhase.STOPPED,
+        spec=spec,
+        persistent_volume_id=original_id,
+    )
+    row = await _row(engine)
+    edit = GPUInstanceUpdate(spec=_persistent_spec(name="pv-2"))
+    if original_id == 5:
+        source = await _build(engine, edit, row)
+        assert source["spec"].volume.persistent.name == "pv-2"
+        assert source["persistent_volume_id"] == 5
+    else:
+        with pytest.raises(InvalidException):
+            await _build(engine, edit, row)
 
 
 @pytest.mark.asyncio
-async def test_spec_edit_stopped_swap_leaves_the_old_pv_intact(engine):
-    """V4: a volume swap re-points the FK and nothing else.
-
-    The previously bound PV is deliberately NOT released — releasing it would
-    destroy user data — so it stays a live row with an unchanged phase and keeps
-    being metered (`storage.capacity` runs from created to deleted, see
-    tests/server/test_pv_metering_lifecycle.py). It has to be deleted explicitly
-    via the PV endpoint, which is why the storage list needs the "attached
-    instances" column to make an idle-but-billed volume visible.
-    """
+@pytest.mark.parametrize("persistent", [True, False])
+async def test_spec_edit_stopped_rejects_another_existing_volume(engine, persistent):
     async with AsyncSession(engine, expire_on_commit=False) as s:
         for pv_id, pv_name in ((4, "pv-1"), (5, "pv-2")):
             s.add(
@@ -263,19 +283,17 @@ async def test_spec_edit_stopped_swap_leaves_the_old_pv_intact(engine):
     await _seed(
         engine,
         phase=GPUInstancePhase.STOPPED,
-        spec=_persistent_spec(name="pv-1"),
-        persistent_volume_id=4,
+        spec=_persistent_spec(name="pv-1") if persistent else _ephemeral_spec(),
+        persistent_volume_id=4 if persistent else None,
     )
     row = await _row(engine)
 
-    source = await _build(
-        engine, GPUInstanceUpdate(spec=_persistent_spec(name="pv-2")), row
-    )
-
-    assert source["persistent_volume_id"] == 5
+    with pytest.raises(InvalidException):
+        await _build(engine, GPUInstanceUpdate(spec=_persistent_spec(name="pv-2")), row)
+    assert (await _row(engine)).persistent_volume_id == row.persistent_volume_id
     async with AsyncSession(engine, expire_on_commit=False) as s:
         old = await GPUInstancePersistentVolume.one_by_id(s, 4)
-    assert old is not None, "the swapped-out volume must not be deleted"
+    assert old is not None
     assert old.status.phase == "Ready", "nor marked for deletion"
 
 

@@ -220,3 +220,49 @@ Click `Stop` to stop an instance and `Start` to start it again — useful for te
     Stopping an instance releases its compute resources, and starting it re-creates the instance. The instance is then assigned a new IP address, and any data in ephemeral storage is lost.
 
 Click `Delete` to delete an instance and release all of its resources.
+
+### Environment and run identity
+
+An instance has a server-assigned `environmentId` across stop/start cycles. Each
+accepted start gets a fresh `runId`. Both are read-only. On a persistent volume,
+the worker spec receives `GPUSTACK_ENVIRONMENT_ID` and `GPUSTACK_RUN_ID`.
+Ephemeral workloads keep their image's original environment. Neither ID grants
+access to a storage location.
+
+Use the environment ID to separate dependency directories within one person's
+workspace. Every workload with the same writable workspace can still access the
+files there. Changing an instance's base image may make installed dependencies
+incompatible. These identifiers alone do not preserve a container's writable
+layer or its running processes.
+
+When confirming a stop, send the displayed `runId` in the JSON body of
+`PUT /v2/gpu-instances/{id}/stop`. Missing or stale IDs return HTTP 409.
+Refresh and confirm again. A start can be cancelled even if its quota evidence expires.
+
+For `DELETE /v2/gpu-instances/{id}`, send the confirmed `runId` in a single
+`If-Match` header, including double quotes, for example
+`If-Match: "ae124f97096f4b499af605aa4909c98b"`. This applies to all disk types.
+A missing, malformed, repeated or stale value returns HTTP 409. Refresh and
+ask for confirmation again before retrying. Upgrade the admin console,
+workbench and API clients before enabling deletion on the new server.
+
+For ephemeral storage the Worker records the launch in the
+`gpustack.ai/run-id` label, leaving the container environment unchanged.
+An existing instance with a persistent volume keeps its original
+`volumeMount` even when stopped. Attempts to change the path return HTTP 422.
+
+A stopped instance keeps its original volume. Replacing `spec.volume` with
+a different persistent volume or switching between ephemeral and persistent
+storage returns HTTP 422 before a new volume is created. You can still edit
+the image on an ordinary instance or convert a legacy template into a direct
+reference to the same volume.
+
+You can change the mount path of a stopped ephemeral volume. Changing its
+capacity returns HTTP 422. For `spec.volume.ephemeral.capacity`, equivalent
+units are accepted. If you enter `2048Mi` for an existing `2Gi` volume, the
+server keeps the original value.
+
+For HTTP 409 on stop or deletion, check `details.code` before acting.
+With `instance_run_mismatch`, refresh the instance and ask for confirmation
+again. With `legacy_volume_release`, contact the administrator to retain the
+original volume before deleting the instance. Never retry automatically.

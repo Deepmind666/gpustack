@@ -33,7 +33,7 @@ from datetime import datetime
 from enum import Enum
 from typing import ClassVar, List, Optional, TYPE_CHECKING
 
-from sqlalchemy import Enum as SQLEnum, String, Text, text
+from sqlalchemy import BigInteger, Enum as SQLEnum, String, Text, text
 from sqlmodel import (
     Column,
     Field,
@@ -450,6 +450,9 @@ class Principal(PrincipalBase, BaseModelMixin, table=True):
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
+    sessions_revoked_us: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
 
     # Login credentials (hashed password + force-change flag) live in
     # the dedicated ``user_passwords`` table; see

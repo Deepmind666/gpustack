@@ -17,8 +17,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import ConflictException, NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import gpu_instance_persistent_volumes as pv_routes
-from gpustack.schemas.gpu_instance_persistent_volumes import PersonalVolumeBinding
 from gpustack.schemas.gpu_instance_persistent_volumes import (
+    PersonalVolumeBinding,
     GPUInstancePersistentVolume,
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,

@@ -224,3 +224,19 @@ Bir örneği durdurmak için `Stop`'e ve tekrar başlatmak için `Start`'e tıkl
     Bir örneğin durdurulması bilgi işlem kaynaklarını serbest bırakır ve başlatılması, örneği yeniden oluşturur. Daha sonra örneğe yeni bir IP adresi atanır ve geçici depolamadaki tüm veriler kaybolur.
 
 Bir örneği silmek ve tüm kaynaklarını serbest bırakmak için `Delete` seçeneğine tıklayın.
+
+### Ortam ve çalıştırma kimliği { #environment-and-run-identity }
+
+Örnek yeniden başlatıldığında `environmentId` sabit kalır ve yeni bir `runId` atanır. Kalıcı birimde `GPUSTACK_ENVIRONMENT_ID` ve `GPUSTACK_RUN_ID` bağımlılık dizinlerini ayırmaya yarar. Paylaşılan dosyalara erişim değişmez.
+
+Durdurma onayı sırasında görülen `runId` değerini `PUT /v2/gpu-instances/{id}/stop` isteğinin JSON gövdesine ekleyin. Eksik veya eski değer 409 yanıtı verir. Listeyi yenileyip tekrar onaylayın. Kota doğrulamasının süresi dolsa da başlatma iptal edilebilir.
+
+Tüm disk türlerinde `DELETE /v2/gpu-instances/{id}` isteğine onaylanan `runId` değerini çift tırnak içinde taşıyan tek bir `If-Match` başlığı ekleyin. Örnek başlık `If-Match: "ae124f97096f4b499af605aa4909c98b"` şeklindedir. Eksik, hatalı, yinelenen veya eski değer 409 yanıtı verir. Verileri yenileyip silme işlemini yeniden onaylayın. Yeni sunucuda silmeyi etkinleştirmeden önce yönetim panelini, çalışma alanını ve API istemcilerini güncelleyin.
+
+Geçici disklerde Worker, çalıştırma kimliğini `gpustack.ai/run-id` etiketine kaydeder. Konteynerin ortam değişkenleri aynı kalır. Kalıcı birimlerde bağlama yolu durdurma sonrasında da korunur. `volumeMount` değişikliği 422 yanıtı verir.
+
+Durdurulan örnek ilk birimini korur. `spec.volume` için başka bir kalıcı birim seçerseniz veya geçici ve kalıcı depolama arasında geçiş yaparsanız yeni birim oluşturulmadan 422 yanıtı döner. Normal bir örneğin imajını değiştirebilir veya eski şablonu aynı birime doğrudan başvuruya dönüştürebilirsiniz.
+
+Durdurduktan sonra geçici birimin bağlama yolunu değiştirebilirsiniz. Kapasite değişikliği 422 yanıtı verir. `spec.volume.ephemeral.capacity` alanı farklı birimlerde eşdeğer değerleri kabul eder. `2Gi` kapasiteli bir birim için `2048Mi` girerseniz sunucu ilk değeri korur.
+
+Durdurma veya silme isteği 409 döndürürse `details.code` alanını kontrol edin. `instance_run_mismatch` için örnek bilgilerini yenileyin ve işlemi yeniden onaylayın. `legacy_volume_release` için örneği silmeden önce yöneticiden ilk birimi korumasını isteyin. Her iki durumda da isteği otomatik olarak yinelemeyin.

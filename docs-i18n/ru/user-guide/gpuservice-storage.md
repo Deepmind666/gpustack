@@ -43,3 +43,56 @@ GPUStack управляет несколькими кластерами Kubernet
 !!! warning
 
     Если хранилище все еще подключено к экземпляру службы графического процессора, его сторона кластера `PersistentVolumeClaim` не удаляется сразу. Поскольку удаление соответствует политике отсрочки, `PersistentVolumeClaim` сохраняется до тех пор, пока связанный экземпляр не будет удален, и только после этого он очищается.
+
+## Управляемые личные рабочие каталоги { #managed-personal-workspaces }
+
+На всех серверах задайте кластер, выделенный тип NFS и абсолютный путь к каталогу, доступному для записи только администратору. По умолчанию лимит равен 300000000000 байт.
+
+- `GPUSTACK_PERSONAL_WORK_CLUSTER_ID`
+- `GPUSTACK_PERSONAL_WORK_TYPE_ID`
+- `GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR`
+- `GPUSTACK_PERSONAL_WORK_LIMIT_BYTES`
+
+При регистрации резервируется привязка. Проверка повторяется каждые 30 секунд. Запрошенный объём сам по себе не подтверждает квоту. Пространство имён и путь имеют следующий вид.
+
+- `gpustack-user-<user_id>`
+- `<NFS prefix>/user-<user_id>/<volume_name>`
+
+Проведите инвентаризацию и согласуйте основной том с пользователем. Запишите выбор в файл и удалите файл после проверки привязки. Остальные тома сохраняются.
+
+- `python -m gpustack.gpu_instances.personal_volumes --cluster-id ID`
+- `choice-<cluster_id>-<owner_principal_id>.json`
+- `cluster_id`, `owner_principal_id`, `volume_id`, `volume_type_id`, `volume_name`, `pvc_uid`
+
+### Проверка перед запуском { #readiness-before-launch }
+
+Из личной сессии проверьте готовность, тип хранилища, совместную запись, UID и путь. Атомарно поместите подтверждение в защищённый каталог. К полям выбора добавьте фактический лимит, время в секундах UTC и результат проверки записи. Подтверждение действует 24 часа.
+
+- `GET /v2/personal-work-volumes/{cluster_id}/readiness`
+- `gpustack.user-<owner_principal_id>.<type_name>`, `ReadWriteMany`, `gpustack-user-<owner_principal_id>`
+- `pvc_uid` ← `metadata.uid`, `user-<owner_principal_id>/${pvc.metadata.name}`
+- `<cluster_id>-<owner_principal_id>-<volume_id>.json`, `limit_bytes`, `verified_at`, `shared_write`
+
+При создании пропустите поле тома и укажите только путь монтирования. Сервер проверит том перед запуском.
+
+- `spec.volume` → `spec.volumeMount: /workspace`
+
+### Сохранение личных файлов { #keeping-personal-files }
+
+Личный том сохраняется после остановки и удаления экземпляра. Сделайте резервную копию и остановите старый экземпляр. Если включено удаление тома вместе с ним, замените шаблон прямой ссылкой с тем же именем до привязки. Иначе сервер выполнит замену при запуске после сверки привязки, квоты, имени, UID и пути. Проверьте файлы после запуска.
+
+- `releaseWithInstance: true`, `releaseWithInstance: false`
+- `volume.persistentTemplate` → `volume.persistent`
+
+### Постоянный системный диск { #optional-persistent-system-disk }
+
+Выполните миграцию и проверьте среду выполнения и отдельное хранилище перед включением. Режим применяется только к новым управляемым экземплярам с фиксированным дайджестом образа. Ответ показывает регистрацию, идентификатор первого запуска сохраняется. Переменные ниже зарезервированы. Удаление экземпляра стирает изменения системы. Для долговременных файлов используйте личный том.
+
+- `GPUSTACK_SYSTEM_DISK_ENABLED`, `d88e5f7102a9`, `GPUSTACK_SYSTEM_DISK_ENABLED=true`, `@sha256:`
+- `systemDiskPersistent`, `system_disk_origin`
+- `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
+- `/workspace`
+
+В одном кластере на личную учётную запись можно создать до двух экземпляров с постоянным системным диском. Остановка сохраняет место, перезапуск использует его повторно. Место освобождается после завершения удаления. Укажите в Operator 50 GiB на диск и ограничьте личное пространство имён двумя томами суммарно до 100 GiB. Фактический размер ограничивает хранилище. Личный том учитывается отдельно. Локальное место выделяет платформа, поэтому опустите `spec.resources.localStorage`.
+
+Проверка готовности возвращает `system_disk_persistent` и `system_disk_creation_paused`. При включённой политике `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` приостанавливает создание, сохраняя возможность перезапуска. При создании можно передать один заголовок `X-Expected-System-Disk` со значением `persistent` или `temporary`. При паузе, превышении лимита или изменении политики сервер отвечает HTTP 409 с `details.code` равным соответственно `system_disk_creation_paused`, `system_disk_limit_exceeded` или `system_disk_policy_changed`. При изменении политики обновите данные и запросите подтверждение повторно.

@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
+from gpustack.gpu_instances.workspace_retention import check_cluster_removal
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     BadRequestException,
@@ -1158,6 +1159,7 @@ async def delete_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
         raise ConflictException(
             message=f"cluster {existing.name}(id: {id}) has model instances, cannot be deleted"
         )
+    await check_cluster_removal(session, id)
     try:
         await existing.delete(session=session)
     except Exception as e:

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import aliased
@@ -15,7 +15,8 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ConflictException,
 )
-from gpustack.gpu_instances.work_volume_retention import needs_inventory_review
+from gpustack.gpu_instances.workspaces import reserve_on_signup
+from gpustack.gpu_instances.workspace_retention import check_user_removal
 from gpustack.schemas.organizations import OrganizationPublic
 from gpustack.schemas.principals import (
     OrgRole,
@@ -31,7 +32,12 @@ from gpustack.schemas.request_priority_classes import (
     default_request_priority_class,
 )
 from gpustack.server.db import async_session
-from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
+from gpustack.server.deps import (
+    EXPECTED_ACTOR_HEADER,
+    CurrentUserDep,
+    SessionDep,
+    TenantContextDep,
+)
 from gpustack.schemas.users import (
     AuthProviderEnum,
     User,
@@ -232,6 +238,7 @@ async def create_user(session: SessionDep, user_in: UserCreate):
         # users do NOT auto-join — admin can add them later if shared
         # workspace access is needed.
         user = await User.create(session, to_create, auto_commit=False)
+        await reserve_on_signup(session, user)
         if user_in.password:
             await set_password(
                 session,
@@ -422,12 +429,7 @@ async def delete_user(session: SessionDep, id: int):
     if await is_only_admin_user(session, user):
         raise ConflictException(message="Cannot delete the only admin user")
 
-    if user.kind == PrincipalType.USER and await needs_inventory_review(session, id):
-        raise ConflictException(
-            message='Review personal storage before account removal; deactivate instead',
-            details={'code': 'work_volume_review'},
-        )
-
+    await check_user_removal(session, user.id)
     # After identity consolidation the user IS its own principal, so
     # deleting the user row also tears down every resource owned by
     # ``owner_principal_id == user.id`` via FK CASCADE. No separate
@@ -451,7 +453,8 @@ me_router = APIRouter()
 
 
 @me_router.get("/me", response_model=UserPublic)
-async def get_user_me(session: SessionDep, user: CurrentUserDep):
+async def get_user_me(session: SessionDep, user: CurrentUserDep, response: Response):
+    response.headers[EXPECTED_ACTOR_HEADER] = "supported"
     return await _to_user_public(session, user)
 
 
