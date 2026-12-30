@@ -70,6 +70,37 @@ claim UID before adoption. It leaves unselected volumes and instances in
 place. Remove the file after verifying the binding. Missing claims for
 existing volumes require operator investigation.
 
+### Automatic quota requests for new workspaces
+
+To request storage-side setup, set `GPUSTACK_PERSONAL_WORK_REQUEST_DIR` on
+every server to a dedicated absolute path outside the evidence directory
+and all user mounts. Keep the directories separate, with neither inside
+the other. Create the request directory first, owned by the server user
+with mode `0700`. Use a durable filesystem that supports hard links and
+directory sync. Give the storage administrator's consumer read access.
+Keep evidence read-only for the server. Leaving the variable unset keeps
+the manual workflow.
+
+Only volumes newly allocated by the controller with this option enabled
+qualify. Complete existing pending jobs before enabling it. The controller
+records the UID returned by a successful new claim creation, then waits for
+an available claim with that UID, the expected capacity and access mode,
+and the bound volume name `pvc-<uid>`. A name conflict, a lost create
+response followed by a conflict, or a changed UID needs administrator
+inspection. Existing volumes, including explicit choices, keep their
+manual enrollment process.
+
+The controller publishes `<cluster_id>-<owner_principal_id>-<volume_id>.json`
+atomically. The object has the six choice fields plus `limit_bytes`,
+`nfs_server`, `nfs_share`, `nfs_subdirectory`, and `requested_at` (Unix
+seconds). The subdirectory includes the owner and the literal placeholder
+`${pvc.metadata.name}`. Failed writes leave the volume pending for retry.
+Conflicting files are never replaced. The consumer must durably retain
+enrollment by volume and UID, handle duplicate deliveries, independently
+verify the storage mapping, and refresh evidence. Once recorded as ready,
+the controller stops issuing requests for that volume. Launch still
+requires fresh evidence.
+
 ### Readiness before launch
 
 `GET /v2/personal-work-volumes/{cluster_id}/readiness` requires a personal

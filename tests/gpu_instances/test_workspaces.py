@@ -1,8 +1,10 @@
 """Local SQL fixture with a worker boundary that can lose its create response."""
 
 import json
+from copy import deepcopy
 from time import time
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -21,6 +23,11 @@ from gpustack.api.tenant import TenantContext
 from gpustack.gpu_instances import system_disk, workspaces as ws
 from gpustack.routes import gpu_instances as routes
 from gpustack.routes.personal_work_volumes import readiness
+from gpustack.schemas.gpu_instance_persistent_volumes import (
+    GPUInstancePersistentVolumeCreate,
+    GPUInstancePersistentVolumePublic,
+    GPUInstancePersistentVolumeUpdate,
+)
 from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
 from gpustack.schemas.gpu_instances import (
     GPUInstanceCreate,
@@ -139,8 +146,13 @@ async def test_retry_does_not_create_storage_for_a_changed_type(workspace):
 
 
 @pytest.mark.asyncio
-async def test_explicit_legacy_choice_checks_owner_and_worker_uid(workspace):
+@pytest.mark.parametrize("enable_request", [False, True])
+async def test_explicit_legacy_choice_checks_owner_and_worker_uid(
+    workspace, monkeypatch, enable_request
+):
     s, policy, ops = workspace
+    if enable_request:
+        policy = enable_requests(policy, monkeypatch)
     for vid, owner in [(10, 1), (11, 1), (20, 2)]:
         s.add(
             ws.Volume(
@@ -175,6 +187,8 @@ async def test_explicit_legacy_choice_checks_owner_and_worker_uid(workspace):
         if vid != 11 or uid != "claim-1":
             assert not slot
     assert slot.persistent_volume_id == 11
+    if enable_request:
+        assert not list(policy.request_dir.iterdir())
     assert len((await s.exec(select(ws.Volume))).all()) == 3
     ops.create_persistent_volume.assert_not_called()
 
@@ -565,3 +579,217 @@ def test_system_disk_edit_preserves_existing_local_storage(resources):
     edit = request(resources=resources).spec
     system_disk.platform_storage(edit, original)
     assert edit.resources.local_storage == "2Gi"
+
+
+def enable_requests(policy, monkeypatch):
+    requests = policy.directory / "requests"
+    evidence = policy.directory / "evidence"
+    evidence.mkdir(mode=0o700)
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR", str(evidence))
+    requests.mkdir(mode=0o700)
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_REQUEST_DIR", str(requests))
+    return ws.configured()
+
+
+@pytest.fixture
+def automatic(workspace, monkeypatch):
+    session, policy, ops = workspace
+    policy = enable_requests(policy, monkeypatch)
+    claim = ops.read_persistent_volume.return_value
+    uid = str(uuid4())
+    claim["metadata"]["uid"] = uid
+    claim["spec"]["capacity"] = "300G"
+    claim["status"]["volume"] = {"name": "pvc-" + uid}
+    ops.create_persistent_volume.return_value = deepcopy(claim)
+    return session, policy, ops, uid
+
+
+@pytest.mark.asyncio
+async def test_new_claim_uid_survives_restart_and_produces_only_a_request(automatic):
+    session, policy, ops, uid = automatic
+    claim = ops.read_persistent_volume.return_value
+    claim["status"]["phase"] = "Pending"
+    await ws.provision(session, 1, policy, 80)
+    assert not ops.create_persistent_volume.await_args.kwargs["ignore_existed"]
+    assert not list(policy.request_dir.iterdir())
+    session.expunge_all()
+    row = (await session.exec(select(ws.Volume))).one()
+    assert row.status.quota_pvc_uid == uid and row.status.quota_cluster_id == 7
+    public = GPUInstancePersistentVolumePublic.model_validate(row, from_attributes=True)
+    assert uid not in public.model_dump_json()
+    assert public.status.phase == "Pending"
+    claim["status"]["phase"] = "Available"
+    await ws.provision(session, 1, policy, 80)
+    path = policy.request_dir / f"7-1-{row.id}.json"
+    content = json.loads(path.read_text())
+    assert 0 < content.pop("requested_at") <= time()
+    assert content == {
+        "cluster_id": 7,
+        "owner_principal_id": 1,
+        "volume_id": row.id,
+        "volume_name": "kb310-c7-u1",
+        "volume_type_id": 4,
+        "pvc_uid": uid,
+        "limit_bytes": 300_000_000_000,
+        "nfs_server": "storage",
+        "nfs_share": "/personal",
+        "nfs_subdirectory": "user-1/${pvc.metadata.name}",
+    }
+    assert not path.stat().st_mode & 0o022
+    assert row.status.phase == "Ready"
+    assert not list(policy.directory.iterdir())
+    assert (
+        await readiness(session, await personal(session), 7, Response())
+    ).reason == "quota_unknown"
+    path.unlink()
+    await ws.provision(session, 1, policy, 80)
+    assert not path.exists()
+    ops.create_persistent_volume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unwritable_or_conflicting_handoff_does_not_lose_job(automatic):
+    session, policy, ops, uid = automatic
+    policy.request_dir.chmod(0o770)
+    with pytest.raises(ValueError, match="Untrusted"):
+        await ws.provision(session, 1, policy, 80)
+    session.expunge_all()
+    row = (await session.exec(select(ws.Volume))).one()
+    assert row.status.phase == "Pending"
+    assert row.status.quota_pvc_uid == uid
+    policy.request_dir.chmod(0o700)
+    path = policy.request_dir / f"7-1-{row.id}.json"
+    target = policy.directory / "other"
+    publish(target, "unrelated")
+    path.symlink_to(target)
+    with pytest.raises(ValueError, match="Conflicting"):
+        await ws.provision(session, 1, policy, 80)
+    assert target.read_text() == "unrelated"
+    path.unlink()
+    await ws.provision(session, 1, policy, 80)
+    assert ws.QuotaRequest.load(path).pvc_uid == uid
+    assert row.status.phase == "Ready"
+    ops.create_persistent_volume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_publication_cannot_replace_another_uid(
+    automatic, monkeypatch
+):
+    session, policy, ops, uid = automatic
+    update = ws.Volume.update
+
+    async def interrupt(volume, session, data):
+        if data["status"].phase == "Ready":
+            raise TimeoutError
+        await update(volume, session, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws.Volume, "update", interrupt)
+        with pytest.raises(TimeoutError):
+            await ws.provision(session, 1, policy, 80)
+
+    session.expunge_all()
+    (path,) = policy.request_dir.glob("*.json")
+    original = ws.QuotaRequest.load(path)
+    assert original.pvc_uid == uid
+    other = original.model_copy(update={"pvc_uid": str(uuid4())})
+    path.write_text(other.model_dump_json())
+    with pytest.raises(ValueError, match="Conflicting"):
+        await ws.provision(session, 1, policy, 80)
+    assert ws.QuotaRequest.load(path) == other
+
+    path.write_text(original.model_dump_json())
+    inode = path.stat().st_ino
+    await ws.provision(session, 1, policy, 80)
+    assert path.stat().st_ino == inode
+    row = (await session.exec(select(ws.Volume))).one()
+    assert row.status.phase == "Ready"
+    ops.create_persistent_volume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_conflicting_worker_claim_is_never_adopted(automatic):
+    session, policy, ops, _ = automatic
+    ops.create_persistent_volume.side_effect = [TimeoutError, FileExistsError]
+    for error in (TimeoutError, FileExistsError):
+        with pytest.raises(error):
+            await ws.provision(session, 1, policy, 80)
+        session.expunge_all()
+        assert not ops.create_persistent_volume.await_args.kwargs["ignore_existed"]
+        assert not list(policy.request_dir.iterdir())
+    ops.read_persistent_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["uid", "owner", "volume", "nfs", "rwx", "capacity"])
+async def test_inconsistent_new_claim_cannot_issue_request(automatic, change):
+    session, policy, ops, _ = automatic
+    claim = ops.read_persistent_volume.return_value
+    if change == "uid":
+        uid = str(uuid4())
+        claim["metadata"]["uid"] = uid
+        claim["status"]["volume"]["name"] = "pvc-" + uid
+    elif change == "owner":
+        claim["metadata"]["namespace"] = "gpustack-user-2"
+    elif change == "volume":
+        claim["status"]["volume"]["name"] = "pvc-" + str(uuid4())
+    elif change == "nfs":
+        ops.read_persistent_volume_type.return_value["spec"]["nfs"]["share"] = "/other"
+    elif change == "rwx":
+        claim["spec"]["accessMode"] = "ReadWriteOnce"
+    else:
+        claim["spec"]["capacity"] = "300Gi"
+    if change in ("rwx", "capacity"):
+        with pytest.raises(ValueError, match="Unexpected"):
+            await ws.provision(session, 1, policy, 80)
+    else:
+        await ws.provision(session, 1, policy, 80)
+    assert not list(policy.request_dir.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_existing_pending_volume_does_not_trigger_quota(automatic):
+    session, policy, ops, _ = automatic
+    session.add(
+        ws.Volume(
+            id=11,
+            name="kb310-c7-u1",
+            owner_principal_id=1,
+            creator_id=1,
+            persistent_volume_type_id=4,
+            spec=ws.Spec(type_="nfs", capacity=str(policy.limit)),
+            status=ws.Status(phase="Pending"),
+        )
+    )
+    await session.flush()
+    session.add(ws.Binding(owner_principal_id=1, cluster_id=7, persistent_volume_id=11))
+    await session.commit()
+    session.expunge_all()
+    await ws.provision(session, 1, policy, 80)
+    ops.create_persistent_volume.assert_not_called()
+    assert not list(policy.request_dir.iterdir())
+
+
+def test_api_payload_cannot_supply_quota_status():
+    payload = dict(
+        name="kb310-c7-u1",
+        spec={"type": "nfs"},
+        status={"phase": "Pending", "quotaClusterId": 7},
+    )
+    for body in [GPUInstancePersistentVolumeCreate, GPUInstancePersistentVolumeUpdate]:
+        assert "status" not in body.model_validate(payload).model_dump()
+
+
+def test_request_directory_must_be_separate_and_not_an_alias(tmp_path, monkeypatch):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    symlink = tmp_path / "alias"
+    symlink.symlink_to(evidence)
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_CLUSTER_ID", "7")
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_TYPE_ID", "4")
+    monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR", str(evidence))
+    for path in ("", "relative", tmp_path, evidence, evidence / "child", symlink):
+        monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_REQUEST_DIR", str(path))
+        with pytest.raises(ValueError):
+            ws.configured()
