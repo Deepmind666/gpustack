@@ -74,12 +74,14 @@ class AuthenticatedPublisher(ABC):
 
     @abstractmethod
     def verified_result(self, cluster_id: int, request: SaveRequest) -> dict:
-        """Verify a received receipt locally, without I/O, or raise.
+        """Verify cluster authentication and definitive outcome without I/O.
 
-        Require the authenticated publisher for this cluster and a definitive
-        outcome after durable private publication and content verification.
-        A timeout, ambiguous commit or missing authentication is not a result.
+        Require durable private content verification for success. Raise on ambiguity.
         """
+
+
+def _scope(record):
+    return record.cluster_id, record.owner_principal_id, record.environment_id
 
 
 async def _lock(session: AsyncSession, run: Run):
@@ -99,11 +101,8 @@ async def _lock(session: AsyncSession, run: Run):
     row = await session.get(
         Version, run.instance_id, with_for_update=True, populate_existing=True
     )
-    if row and (
-        row.owner_principal_id != run.owner_principal_id
-        or row.environment_id != run.environment_id
-    ):
-        raise ValueError("Wrong save owner or environment")
+    if row and _scope(row) != _scope(instance):
+        raise ValueError("Wrong save scope")
     return instance, row
 
 
@@ -111,15 +110,16 @@ def _head(row: Version) -> Optional[Ready]:
     head = Ready.model_validate(row.head) if row.head is not None else None
     if bool(head) != (row.confirmed_at is not None):
         raise ValueError("Missing save confirmation")
+    if row.save_state not in ("pending", "ready", "failed"):
+        raise ValueError("Unknown save state")
     if row.save_state == "ready":
         if not head or any(
             getattr(head, k) != getattr(row, k) for k in SaveRequest.model_fields
         ):
             raise ValueError("Unverified save")
-    elif not head:
-        if row.version != 1 or row.parent_digest is not None:
-            raise ValueError("Missing parent")
-    elif (
+    elif not head and (row.version != 1 or row.parent_digest is not None):
+        raise ValueError("Missing parent")
+    elif head and (
         head.version + 1 != row.version
         or head.manifest_digest != row.parent_digest
         or head.request_id == row.request_id
@@ -137,7 +137,7 @@ async def begin_save(
     session: AsyncSession, run: Run, *, base_digest: str, architecture: str
 ) -> SaveRequest:
     """Pin trusted image facts. Commit before dispatching outside this transaction."""
-    _, row = await _lock(session, run)
+    instance, row = await _lock(session, run)
     head = _head(row) if row else None
     if row and (row.base_digest != base_digest or row.architecture != architecture):
         raise ValueError("Incompatible image")
@@ -157,7 +157,7 @@ async def begin_save(
     if row:
         row.sqlmodel_update(values)
     else:
-        session.add(Version(**values))
+        session.add(Version(cluster_id=instance.cluster_id, **values))
     await session.flush()
     return request
 
@@ -166,11 +166,13 @@ async def confirm_save(
     session: AsyncSession,
     expected: SaveRequest,
     publisher: Optional[AuthenticatedPublisher] = None,
+    *,
+    current: Optional[Run] = None,
 ) -> Literal["ready", "failed"]:
-    """Apply one definitive receipt to the exact outstanding save or raise."""
+    """Reconcile a prior request only with an explicitly pinned current run."""
     if not isinstance(publisher, AuthenticatedPublisher):
         raise PermissionError("No authenticated publisher")
-    instance, row = await _lock(session, expected)
+    instance, row = await _lock(session, current or expected)
     if (
         not row
         or row.save_state != "pending"
@@ -213,16 +215,12 @@ class VersionSummary(BaseModel):
 
 async def summary(session: AsyncSession, instance: GPUInstance) -> VersionSummary:
     row = await session.get(Version, instance.id, populate_existing=True)
-    if (
-        not row
-        or row.owner_principal_id != instance.owner_principal_id
-        or row.environment_id != instance.environment_id
-    ):
+    if not row or _scope(row) != _scope(instance):
         return VersionSummary()
     head = _head(row)
     current = row.run_id == instance.run_id
     return VersionSummary(
-        save_state=row.save_state if current else "none",
+        save_state=row.save_state if current or row.save_state == "pending" else "none",
         version=head.version if head else None,
         confirmed_at=row.confirmed_at,
         error_code=row.error_code if current else None,

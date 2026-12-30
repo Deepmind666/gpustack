@@ -20,6 +20,7 @@ def upgrade() -> None:
         op.create_table(
             _TABLE,
             sa.Column('instance_id', sa.Integer(), fk, primary_key=True, autoincrement=False),
+            sa.Column('cluster_id', sa.Integer(), nullable=False),
             sa.Column('owner_principal_id', sa.Integer(), nullable=False),
             sa.Column('environment_id', sa.String(32), nullable=False),
             sa.Column('run_id', sa.String(32), nullable=False),

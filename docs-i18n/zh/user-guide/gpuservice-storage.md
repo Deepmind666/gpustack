@@ -92,3 +92,7 @@ GPUStack 可管理多个 Kubernetes 集群，并提供统一界面，在这些�
 - `systemDiskPersistent`, `system_disk_origin`
 - `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
 - `/workspace`
+
+每个个人账号在同一集群最多有两台持久实例，停机仍占额度，重开复用原额度。删除完成后才可复用名额。Operator 申请 50 GiB 系统盘，集群按个人命名空间限制两卷合计 100 GiB，存储端限制实际容量。个人盘另计。节点临时空间由平台管理，创建时省略 `spec.resources.localStorage`，编辑时保留已有分配。
+
+就绪接口返回 `system_disk_persistent` 和 `system_disk_creation_paused`。保持总开关启用并设置 `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` 可以暂停新建并保留重开。新建时可用单个 `X-Expected-System-Disk` 请求头声明页面所示的 `persistent` 或 `temporary`。暂停、超额和策略变化分别返回 HTTP 409，`details.code` 为 `system_disk_creation_paused`、`system_disk_limit_exceeded` 或 `system_disk_policy_changed`。策略变化后请刷新并重新确认。

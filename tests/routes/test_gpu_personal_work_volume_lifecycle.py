@@ -1,5 +1,6 @@
 """Real SQL, cookie authentication and management routes with an in-memory worker."""
 
+import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from secrets import token_urlsafe
@@ -199,6 +200,8 @@ async def platform(tmp_path, monkeypatch):
     monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID_INITIALIZED", False)
     monkeypatch.setattr(principals, "_AUTHENTICATED_PRINCIPAL_ID", 0)
     monkeypatch.setattr(cache, "cache", SimpleMemoryCache())
+    monkeypatch.delenv("GPUSTACK_SYSTEM_DISK_ENABLED", raising=False)
+    monkeypatch.delenv("GPUSTACK_SYSTEM_DISK_ALLOW_NEW", raising=False)
     monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_CLUSTER_ID", "7")
     monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_TYPE_ID", "4")
     monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_EVIDENCE_DIR", str(tmp_path))
@@ -215,7 +218,8 @@ async def platform(tmp_path, monkeypatch):
     register_handlers(app)
     app.include_router(api_router)
     async with AsyncExitStack() as stack:
-        engine = create_async_engine("sqlite+aiosqlite://")
+        # Parallel HTTP requests must have separate transactions.
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
         stack.push_async_callback(engine.dispose)
         monkeypatch.setattr(db, "engine", engine)
         pwd = token_urlsafe()
@@ -285,6 +289,8 @@ async def prepare(client, owner, rows):
     assert await call(client, "GET", READY) == {
         "cluster_id": 7,
         "enabled": True,
+        "system_disk_persistent": False,
+        "system_disk_creation_paused": False,
         "mount_path": "/workspace",
         "binding": {
             "cluster_id": 7,
@@ -455,6 +461,7 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     monkeypatch.delenv(flag, raising=False)
     old = await call(a, "POST", INSTANCES, json={**CREATE, "name": "old"})
     assert old["systemDiskPersistent"] is False
+    assert old["spec"]["resources"]["localStorage"] == "2Gi"
     monkeypatch.setenv(flag, "true")
     controller = GPUInstanceController(get_global_config())
     controller._requeue_after = lambda *args: None
@@ -488,6 +495,7 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     iid = created["id"]
     url = f"{INSTANCES}/{iid}"
     assert created["systemDiskPersistent"] is True
+    assert created["spec"]["resources"].get("localStorage") is None
     assert not created["spec"].get("env")
     assert "systemDiskOrigin" not in created and "system_disk_origin" not in created
     assert (await call(a, "GET", url))["systemDiskPersistent"] is True
@@ -505,6 +513,7 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     def verify_worker(run):
         spec = rows[ns, "instances", "train"]["spec"]
         assert spec["image"] == request["spec"]["image"]
+        assert "localStorage" not in spec["resources"]
         assert spec["volume"]["persistent"]["name"] == proof.volume_name
         assert spec["env"] == [
             {"name": "GPUSTACK_ENVIRONMENT_ID", "value": created["environmentId"]},
@@ -526,9 +535,11 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
         {"env": [{"name": "GPUSTACK_SYSTEM_DISK_ORIGIN", "value": origin}]},
     ):
         await call(a, "PUT", url, 422, json={"spec": {**created["spec"], **change}})
-    updated = await call(
-        a, "PUT", url, json={"spec": {**created["spec"], "command": ["bash"]}}
-    )
+    modified = deepcopy(created["spec"])
+    modified["resources"]["localStorage"] = "5Ti"
+    modified["command"] = ["bash"]
+    updated = await call(a, "PUT", url, json={"spec": modified})
+    assert updated["spec"]["resources"].get("localStorage") is None
     assert updated["systemDiskPersistent"] and updated["runId"] == origin
     monkeypatch.delenv(flag)
     await call(a, "PUT", url + "/start", 409)
@@ -557,6 +568,110 @@ async def test_persistent_system_disk_lifetime(platform, monkeypatch):
     replacement = await call(a, "POST", INSTANCES, json=request)
     assert replacement["environmentId"] != created["environmentId"]
     assert replacement["runId"] != origin
+
+
+@pytest.mark.asyncio
+async def test_personal_system_disk_capacity(platform, monkeypatch):
+    ((a, alice), (b, bob)), rows, _ = platform
+    await prepare(a, alice, rows)
+    await prepare(b, bob, rows)
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", "true")
+    request = deepcopy(CREATE)
+    request["spec"]["image"] = "registry.example/test@sha256:" + "a" * 64
+    request["spec"]["resources"].pop("localStorage")
+    first = await call(a, "POST", INSTANCES, json=request)
+
+    results = await asyncio.gather(
+        *(
+            a.post(INSTANCES, json={**request, "name": name})
+            for name in ("two", "three")
+        )
+    )
+    assert sorted(r.status_code for r in results) == [200, 409]
+    accepted = next(r.json() for r in results if r.status_code == 200)
+    rejected = next(r.json() for r in results if r.status_code == 409)
+    assert rejected["details"]["code"] == "system_disk_limit_exceeded"
+    assert (await call(b, "POST", INSTANCES, json=request))["systemDiskPersistent"]
+
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+
+    async def settle(instance):
+        for _ in range(2):
+            await ctl._reconcile_instance(instance["id"], {})
+
+    for instance in (first, accepted):
+        await settle(instance)
+        url = f"{INSTANCES}/{instance['id']}"
+        await call(a, "PUT", url + "/stop", 202, json={"runId": instance["runId"]})
+        await settle(instance)
+        assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+
+    third = {**request, "name": "later"}
+    denied = await call(a, "POST", INSTANCES, 409, json=third)
+    assert denied["details"]["code"] == "system_disk_limit_exceeded"
+    resumed = await call(a, "PUT", url + "/start", 202)
+    assert resumed["environmentId"] == accepted["environmentId"]
+    first_url = f"{INSTANCES}/{first['id']}"
+    await call(a, "DELETE", first_url, 202, headers=delete_headers(first))
+    await call(a, "POST", INSTANCES, 409, json=third)
+    await settle(first)
+    assert (await call(a, "POST", INSTANCES, json=third))["systemDiskPersistent"]
+
+
+@pytest.mark.asyncio
+async def test_expected_system_disk_rejects_policy_drift(platform, monkeypatch):
+    ((a, alice), _), rows, _ = platform
+    await prepare(a, alice, rows)
+    header = "X-Expected-System-Disk"
+    request = deepcopy(CREATE)
+    request["spec"]["image"] = "registry.example/test@sha256:" + "a" * 64
+    for enabled, expected in (("false", "temporary"), ("true", "persistent")):
+        monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", enabled)
+        changed = "temporary" if expected == "persistent" else "persistent"
+        for headers in ({header: changed}, [(header, expected)] * 2, {header: ""}):
+            rejected = await call(
+                a, "POST", INSTANCES, 409, json=request, headers=headers
+            )
+            assert rejected["details"]["code"] == "system_disk_policy_changed"
+        created = await call(
+            a,
+            "POST",
+            INSTANCES,
+            json={**request, "name": expected},
+            headers={header: expected},
+        )
+        assert created["systemDiskPersistent"] == (enabled == "true")
+
+
+@pytest.mark.asyncio
+async def test_creation_pause_preserves_restart(platform, monkeypatch):
+    ((a, alice), _), rows, _ = platform
+    await prepare(a, alice, rows)
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", "true")
+    request = deepcopy(CREATE)
+    request["spec"]["image"] = "registry.example/test@sha256:" + "a" * 64
+    assert (await call(a, "GET", READY))["system_disk_persistent"]
+    active = await call(a, "POST", INSTANCES, json=request)
+    ctl = GPUInstanceController(get_global_config())
+    ctl._requeue_after = lambda *args: None
+    url = f"{INSTANCES}/{active['id']}"
+    await ctl._reconcile_instance(active["id"], {})
+    await call(a, "PUT", url + "/stop", 202, json={"runId": active["runId"]})
+    for _ in range(2):
+        await ctl._reconcile_instance(active["id"], {})
+
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ALLOW_NEW", "false")
+    info = await call(a, "GET", READY)
+    assert info["ready"] and info["system_disk_creation_paused"]
+    second = {**request, "name": "second"}
+    denied = await call(a, "POST", INSTANCES, 409, json=second)
+    assert denied["details"]["code"] == "system_disk_creation_paused"
+    reopened = await call(a, "PUT", url + "/start", 202)
+    assert reopened["environmentId"] == active["environmentId"]
+    assert reopened["systemDiskPersistent"]
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ALLOW_NEW", "true")
+    assert (await call(a, "POST", INSTANCES, json=second))["systemDiskPersistent"]
 
 
 @pytest.mark.asyncio
@@ -1026,3 +1141,33 @@ async def test_unmanaged_volume_replacement(platform, monkeypatch, persistent, t
     await reconcile(3)
     await call(a, "GET", url, 404)
     assert await claims() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ({"volume": {"ephemeral": {"capacity": "3Gi"}}}, 422),
+        ({"volume": {"ephemeral": {"capacity": "2048Mi"}}}, 200),
+        ({"image": "registry.example/test:2"}, 200),
+        ({"volumeMount": "/mydir"}, 200),
+    ],
+    ids=["resize", "equivalent", "image", "mount"],
+)
+async def test_stopped_ephemeral_capacity(platform, monkeypatch, change, expected):
+    client, _, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    spec = {**old["spec"], **change}
+    await call(client, "PUT", url, expected, json={"spec": spec})
+    # Rejected and equivalent quantities both leave the original units intact.
+    stored = (await call(client, "GET", url))["spec"]
+    assert stored == {**spec, "volume": old["spec"]["volume"]}
+
+    run = await call(client, "PUT", url + "/start", 202)
+    await reconcile(3)
+    assert (await call(client, "GET", url))["status"]["phase"] == "Ready"
+    assert worker()["spec"]["volume"] == {"ephemeral": {"capacity": "2Gi"}}
+    assert worker()["spec"]["volumeMount"] == spec["volumeMount"]
+    assert worker()["spec"]["image"] == spec["image"]
+    await call(client, "DELETE", url, 202, headers=delete_headers(run))
+    await reconcile(3)
+    await call(client, "GET", url, 404)

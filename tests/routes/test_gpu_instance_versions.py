@@ -13,16 +13,13 @@ from sqlalchemy import inspect, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import NotFoundException
-from gpustack.api.tenant import TenantContext
 from gpustack.gpu_instances import versions as v
 from gpustack.routes.gpu_instances import get_environment_version
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstanceVersion
-from gpustack.schemas.principals import Principal, PrincipalType
 from tests.routes import test_gpu_instances as instances
+from tests.routes.test_gpu_service_authorization import _context
 
 engine = instances.engine
-
-
 RUN = v.Run(
     owner_principal_id=7,
     instance_id=12,
@@ -37,13 +34,9 @@ async def read(db, ctx, instance_id):
 
 
 def _personal(user_id):
-    return TenantContext(
-        Principal(id=user_id, name=f"student-{user_id}", kind=PrincipalType.USER),
-        False,
-        user_id,
-        None,
-        current_is_personal_scope=True,
-    )
+    ctx = _context("personal")
+    ctx.user.id = user_id
+    return replace(ctx, current_principal_id=user_id)
 
 
 class Receipt(v.AuthenticatedPublisher):
@@ -79,15 +72,9 @@ def migrate(conn, up):
 async def db(engine):
     await instances._seed(engine, phase="Ready")
     async with engine.begin() as conn:
-        await conn.execute(
-            update(GPUInstance).values(
-                id=12,
-                owner_principal_id=7,
-                creator_id=7,
-                environment_id=RUN.environment_id,
-                run_id=RUN.run_id,
-            )
-        )
+        fields = RUN.model_dump()
+        fields["id"] = fields.pop("instance_id")
+        await conn.execute(update(GPUInstance).values(creator_id=7, **fields))
         await conn.run_sync(migrate, True)
     async with AsyncSession(engine, expire_on_commit=False) as session:
         yield session
@@ -96,7 +83,8 @@ async def db(engine):
 
 
 @pytest.mark.asyncio
-async def test_verified_chain_and_private_summary(db, monkeypatch):
+@pytest.mark.parametrize("failed", [False, True])
+async def test_verified_chain_and_private_summary(db, monkeypatch, failed):
     user = _personal(7)
     assert (await read(db, user, 12)).save_state == "none"
     with monkeypatch.context() as patch:
@@ -115,10 +103,9 @@ async def test_verified_chain_and_private_summary(db, monkeypatch):
     assert keys == {"saveState", "version", "confirmedAt", "errorCode"}
     admin = replace(_personal(9), is_platform_admin=True, current_principal_id=None)
     assert await read(db, admin, 12) == saved
-    service = _personal(7)
-    service.user.kind = PrincipalType.SYSTEM
     peer = replace(admin, current_principal_id=7, current_is_personal_scope=False)
-    for ctx in (_personal(9), service, peer, replace(peer, is_platform_admin=False)):
+    member = replace(peer, is_platform_admin=False)
+    for ctx in (_personal(9), _context("worker"), peer, member):
         with pytest.raises(NotFoundException):
             await read(db, ctx, 12)
     with pytest.raises(ValueError):
@@ -142,8 +129,21 @@ async def test_verified_chain_and_private_summary(db, monkeypatch):
     assert retry.request_id != child.request_id and retry.version == 2
     with pytest.raises(ValueError):
         await v.confirm_save(db, child, Receipt(child))
-    assert await v.confirm_save(db, retry, Receipt(retry)) == "ready"
-    assert (await read(db, user, 12)).version == 2
+    await db.commit()
+    later = run.model_copy(update={"run_id": uuid4().hex})
+    await db.exec(update(GPUInstance).values(run_id=later.run_id))
+    await db.commit()
+    pending = await read(db, user, 12)
+    assert pending.save_state == "pending" and pending.version == 1
+    with pytest.raises(ValueError, match="Unresolved previous save"):
+        await v.begin_save(db, later, **IMAGE)
+    with pytest.raises(ValueError):
+        await v.confirm_save(db, retry, Receipt(child), current=later)
+    await v.confirm_save(db, retry, Receipt(retry, fail=failed), current=later)
+    await db.commit()
+    resolved = await read(db, user, 12)
+    assert resolved.version == (1 if failed else 2) and resolved.save_state == "none"
+    assert (await v.begin_save(db, later, **IMAGE)).version == resolved.version + 1
 
 
 @pytest.mark.asyncio
@@ -171,6 +171,7 @@ async def test_only_correlated_authenticated_results_advance(db):
     assert (await read(db, _personal(7), 12)).save_state == "pending"
     for change in (
         dict(cluster_id=3),
+        dict(environment_id=uuid4().hex),
         dict(owner_principal_id=9),
         dict(run_id=uuid4().hex),
     ):

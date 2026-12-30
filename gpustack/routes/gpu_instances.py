@@ -31,10 +31,12 @@ Route → target phase:
 """
 
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional, Tuple, Union
+from decimal import DecimalException, Inexact, localcontext
+from typing import Annotated, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header, Response
+from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -177,18 +179,16 @@ async def get_gpu_instance(
 async def get_environment_version(
     session: SessionDep, ctx: TenantContextDep, id: int, response: Response
 ) -> versions.VersionSummary:
-    instance = ensure_visible(await GPUInstance.one_by_id(session, id), ctx)
-    if instance.deleted_at or ctx.user.kind != PrincipalType.USER:
-        raise NotFoundException(message="GPU instance not found")
-    owner = (
-        instance.owner_principal_id
-        if ctx.current_is_personal_scope
-        else instance.creator_id
-    )
-    if not (bypass_tenant_filter(ctx) or owner == ctx.user.id):
+    row = ensure_visible(await GPUInstance.one_by_id(session, id, refresh=True), ctx)
+    owner = row.owner_principal_id if ctx.current_is_personal_scope else row.creator_id
+    if (
+        row.deleted_at
+        or ctx.user.kind != PrincipalType.USER
+        or not (bypass_tenant_filter(ctx) or owner == ctx.user.id)
+    ):
         raise NotFoundException(message="GPU instance not found")
     response.headers["Cache-Control"] = "private, no-store"
-    return await versions.summary(session, instance)
+    return await versions.summary(session, row)
 
 
 @router.post(
@@ -198,6 +198,9 @@ async def create_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     create_obj: GPUInstanceCreate,
+    expected_disk: Annotated[
+        Optional[List[str]], Header(alias="X-Expected-System-Disk")
+    ] = None,
 ):
     if create_obj.cluster_id is None:
         raise InvalidException(message="cluster_id is required")
@@ -228,7 +231,7 @@ async def create_gpu_instance(
         assert_cluster_gpu_service(cluster)
 
     persistent_volume_id, persistent_disk = await _validate_create_obj(
-        session, ctx, create_obj
+        session, ctx, create_obj, expected_disk
     )
 
     type_snapshot = await _resolve_type_snapshot(
@@ -414,6 +417,7 @@ async def _validate_create_obj(
     session: AsyncSession,
     ctx: TenantContext,
     create_obj: GPUInstanceCreate,
+    expected_disk: Optional[List[str]] = None,
 ) -> Tuple[Optional[int], bool]:
     """Enforce create-time invariants that aren't expressible in the schema.
 
@@ -426,10 +430,24 @@ async def _validate_create_obj(
 
     validate_k8s_object_name(create_obj.name)
     managed_id = await enforce(session, ctx, create_obj, create=True)
+    persist = managed_id is not None and system_disk.enabled()
+    if expected_disk is not None and expected_disk != [
+        "persistent" if persist else "temporary"
+    ]:
+        raise ConflictException(
+            message="System disk policy changed. Review storage before creating.",
+            details={"code": "system_disk_policy_changed"},
+        )
     if managed_id is not None:
-        persist = system_disk.enabled()
         if persist:
             system_disk.validate_base(create_obj.spec)
+            system_disk.platform_storage(create_obj.spec)
+            await system_disk.admit_new(
+                session,
+                create_obj.owner_principal_id,
+                create_obj.cluster_id,
+                managed_id,
+            )
         return managed_id, persist
 
     volume_id = await _resolve_volume(
@@ -677,6 +695,19 @@ def _build_create_source(
     return source
 
 
+def _same_capacity(original: str, requested: str) -> bool:
+    """Compare Kubernetes quantities without rounding either value to bytes."""
+    try:
+        with localcontext() as ctx:
+            # The largest binary suffix (Ei) can add 19 significant digits.
+            ctx.prec = max(len(original), len(requested)) + 19
+            ctx.traps[Inexact] = True
+            size = parse_quantity(original)
+            return size.is_finite() and size > 0 and size == parse_quantity(requested)
+    except (DecimalException, ValueError):
+        return False
+
+
 async def _validate_volume_edit(
     session: AsyncSession, instance: GPUInstance, spec: GPUInstanceSpec
 ):
@@ -690,8 +721,8 @@ async def _validate_volume_edit(
         )
     if requested == original:
         return
-    # A capacity edit keeps the same ephemeral storage kind. Exclude mixed
-    # selections without running the create path, which can provision a PV.
+    # The Operator keeps spec.volume immutable even while stopped. Accept
+    # equivalent units but always replay the Worker's original quantity.
     if (
         volume_id is None
         and original
@@ -700,6 +731,13 @@ async def _validate_volume_edit(
         and requested.ephemeral
         and requested == GPUInstanceVolume(ephemeral=requested.ephemeral)
     ):
+        if not _same_capacity(
+            original.ephemeral.capacity, requested.ephemeral.capacity
+        ):
+            raise InvalidException(
+                message="Cannot change an existing ephemeral volume capacity"
+            )
+        requested.ephemeral.capacity = original.ephemeral.capacity
         return
     # An old template can be retained as a direct reference. A different
     # volume reusing its name must never replace the original database row.
