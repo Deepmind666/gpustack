@@ -27,6 +27,8 @@ class Run(BaseModel):
     owner_principal_id: PositiveInt
     creator_id: PositiveInt
     instance_id: PositiveInt
+    cluster_id: Optional[PositiveInt] = None
+    persistent_volume_id: Optional[PositiveInt] = None
     environment_id: Identity
     run_id: Identity
     pod_uid: str = Field(pattern=r"^\S+$")
@@ -68,6 +70,8 @@ def current_run(row: GPUInstance, pod_uid: str) -> Optional[Run]:
             owner_principal_id=row.owner_principal_id,
             creator_id=row.creator_id,
             instance_id=row.id,
+            cluster_id=row.cluster_id,
+            persistent_volume_id=row.persistent_volume_id,
             environment_id=getattr(row, "environment_id", None),
             run_id=getattr(row, "run_id", None),
             pod_uid=pod_uid,

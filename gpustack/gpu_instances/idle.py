@@ -126,7 +126,9 @@ def review_idle(
 def persistent_workspace(row: GPUInstance) -> bool:
     volume = row.spec.volume
     return bool(
-        row.persistent_volume_id
+        row.owner_principal_id == row.creator_id
+        and row.cluster_id
+        and row.persistent_volume_id
         and row.spec.volume_mount == "/workspace"
         and volume
         and volume.ephemeral is None
@@ -168,7 +170,21 @@ class IdleRecorder:
         row = await GPUInstance.one_by_id(
             session, run.instance_id, for_update=True, refresh=True
         )
-        if not row or current_run(row, run.pod_uid) != run:
+        if not row:
+            return None
+        if not row.is_ready() and (
+            row.run_id == run.run_id
+            and row.environment_id == run.environment_id
+            and row.cluster_id == run.cluster_id
+            and row.owner_principal_id == run.owner_principal_id
+            and row.creator_id == run.creator_id
+        ):
+            record = await get_record(session, row.id, lock=True)
+            if record is not None:
+                await session.delete(record)
+                await session.flush()
+            return None
+        if current_run(row, run.pod_uid) != run:
             return None
         if not persistent_workspace(row):
             workload = "temporary"
