@@ -92,3 +92,7 @@ Oluştururken birim alanını atlayıp yalnızca bağlama yolunu belirtin. Sunuc
 - `systemDiskPersistent`, `system_disk_origin`
 - `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
 - `/workspace`
+
+Her kişisel hesap, küme başına en fazla iki kalıcı örnek oluşturabilir. Durdurulan örnek kotaya dahildir. Yeniden başlatma aynı hakkı kullanır. Silme tamamlanınca hak serbest kalır. Operator içinde her sistem diskini 50 GiB ile sınırlayın. Kişisel ad alanı başına en fazla iki birime ve toplam 100 GiB kapasiteye izin verin. Gerçek kapasiteyi depolama sistemi uygular. Kişisel birim ayrı tutulur. Yerel alanı platform yönettiği için `spec.resources.localStorage` alanını atlayın.
+
+Hazırlık yanıtı `system_disk_persistent` ve `system_disk_creation_paused` alanlarını içerir. Politika etkinken `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` yeni örnek oluşturmayı duraklatır ve yeniden başlatmaya izin verir. Oluşturma isteğinde bir `X-Expected-System-Disk` başlığı ile `persistent` veya `temporary` gönderebilirsiniz. Duraklatma, kota aşımı ve politika değişikliği HTTP 409 döndürür. `details.code` sırasıyla `system_disk_creation_paused`, `system_disk_limit_exceeded` veya `system_disk_policy_changed` olur. Politika değiştiğinde bilgileri yenileyip yeniden onay alın.

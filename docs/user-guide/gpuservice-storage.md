@@ -118,8 +118,8 @@ for existing SSH sessions must be handled separately during offboarding.
 
 Leave `GPUSTACK_SYSTEM_DISK_ENABLED` unset until the operator and node
 runtime support persistent system disks and their deletion. The server
-only supplies trusted launch identities. It cannot save or restore a
-filesystem by itself. Apply migration `d88e5f7102a9` before deploying the
+checks admission and supplies trusted launch identities. The runtime
+saves and restores the filesystem. Apply migration `d88e5f7102a9` before deploying the
 new server. Configure the same policy on every server replica.
 
 Set `GPUSTACK_SYSTEM_DISK_ENABLED=true` to enroll new instances when the
@@ -141,5 +141,21 @@ enrolled instances remain.
 A compatible runtime keeps per-instance changes relative to the pinned
 image. Removing the instance discards those changes. Keep files needed
 after deletion in the separate personal workspace at `/workspace`.
-The server sets no fixed system disk quota. The personal workspace limit
-applies only to the personal volume.
+The server allows two enrolled instances per personal account per cluster.
+Stopped instances keep their slots until deletion completes. Restarting
+an existing instance reuses its slot. Configure the Operator to request a
+50 GiB system volume and enforce two volumes totaling at most 100 GiB per
+personal namespace in the cluster. Storage must enforce actual capacity.
+The personal workspace has a separate limit. Omit
+`spec.resources.localStorage` for enrolled instances. The server ignores
+requests to change node-local storage and preserves legacy allocations.
+
+Readiness reports `system_disk_persistent` and `system_disk_creation_paused`.
+Keep the policy enabled and set `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` to
+pause creation while allowing restarts. Creation returns HTTP 409 with
+`details.code` set to `system_disk_creation_paused` during a pause or
+`system_disk_limit_exceeded` at capacity. Clients may send a single
+`X-Expected-System-Disk` header on creation with `persistent` or `temporary`
+from the displayed policy. A mismatch returns HTTP 409 with
+`system_disk_policy_changed`. Refresh readiness and ask for confirmation
+again before retrying.

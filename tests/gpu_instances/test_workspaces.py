@@ -18,7 +18,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
 )
 from gpustack.api.tenant import TenantContext
-from gpustack.gpu_instances import workspaces as ws
+from gpustack.gpu_instances import system_disk, workspaces as ws
 from gpustack.routes import gpu_instances as routes
 from gpustack.routes.personal_work_volumes import readiness
 from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
@@ -536,3 +536,32 @@ async def test_system_disk_policy_excludes_org_and_unmanaged_rows(
     obj = request(volume={"ephemeral": {}})
     obj.owner_principal_id = 1
     assert await routes._validate_create_obj(s, ctx, obj) == (None, False)
+
+
+@pytest.mark.asyncio
+async def test_system_disk_slots_require_exact_cluster_binding(prepared, monkeypatch):
+    session, _, _, proof = prepared
+    monkeypatch.setenv("GPUSTACK_SYSTEM_DISK_ENABLED", "true")
+    monkeypatch.delenv("GPUSTACK_SYSTEM_DISK_ALLOW_NEW", raising=False)
+    for name in ("one", "two"):
+        row = GPUInstance(
+            owner_principal_id=1, cluster_id=8, name=name, spec=request().spec
+        )
+        row.system_disk_origin = row.run_id
+        session.add(row)
+    await session.commit()
+
+    volume = proof["volume_id"]
+    await system_disk.admit_new(session, 1, 7, volume)
+    for owner, cluster, vid in ((1, 8, volume), (2, 7, volume), (1, 7, volume + 1)):
+        with pytest.raises(ConflictException) as conflict:
+            await system_disk.admit_new(session, owner, cluster, vid)
+        assert "binding changed" in conflict.value.message
+
+
+@pytest.mark.parametrize("resources", [None, {"localStorage": "5Ti"}])
+def test_system_disk_edit_preserves_existing_local_storage(resources):
+    original = request(resources={"localStorage": "2Gi"}).spec
+    edit = request(resources=resources).spec
+    system_disk.platform_storage(edit, original)
+    assert edit.resources.local_storage == "2Gi"

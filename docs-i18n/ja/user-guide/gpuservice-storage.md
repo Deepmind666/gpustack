@@ -88,3 +88,7 @@ GPUStack は複数の Kubernetes クラスターを管理し、クラスター�
 - `systemDiskPersistent`, `system_disk_origin`
 - `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
 - `/workspace`
+
+個人アカウントごとに各クラスターで永続インスタンスを 2 台まで作成できます。停止中も枠を使い、再起動時は同じ枠を使います。削除完了後に枠が空きます。Operator でシステムディスクを 50 GiB に設定し、個人用の名前空間ごとに 2 巻、合計 100 GiB を上限とします。実容量はストレージで制限します。個人ボリュームは別枠です。ローカル領域はプラットフォームが管理するため `spec.resources.localStorage` を省略してください。
+
+準備状態には `system_disk_persistent` と `system_disk_creation_paused` が含まれます。機能を有効にしたまま `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` を設定すると再起動を許可したまま新規作成を停止できます。作成時に `X-Expected-System-Disk` ヘッダーで `persistent` または `temporary` を 1 回だけ指定できます。停止中、上限超過、ポリシー変更の場合は HTTP 409 が返ります。`details.code` は順に `system_disk_creation_paused`、`system_disk_limit_exceeded`、`system_disk_policy_changed` です。ポリシー変更時は更新して再確認してください。
