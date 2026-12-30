@@ -1007,10 +1007,12 @@ class GPUInstanceController:
             observed.phase in (self.PHASE_STOPPED, self.PHASE_STOPPING)
             and read.get("spec", {}).get("stop") is True
         ):
-            if observed.phase == self.PHASE_STOPPED:
-                stopped_run = worker_identity.stopped_run(fresh, read)
-                if stopped_run and stopped_run != fresh.run_id:
-                    observed.start_source_run_id = stopped_run
+            if (
+                observed.phase == self.PHASE_STOPPED
+                and source
+                and worker_identity.stopped_run(fresh, read) == source
+            ):
+                observed.start_source_run_id = source
             await self._write_status(
                 session, fresh, observed, requeue_if_transitioning=True
             )

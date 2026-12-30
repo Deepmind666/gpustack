@@ -905,6 +905,42 @@ async def unmanaged(platform, monkeypatch, *, persistent=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_stop_does_not_adopt_an_older_stopped_run(
+    platform, monkeypatch, persistent
+):
+    a, _, old, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=persistent
+    )
+    stale = deepcopy(worker())
+    launch = await call(a, "PUT", url + "/start", 202, json={"runId": old["runId"]})
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    current = deepcopy(worker())
+    await call(a, "PUT", url + "/stop", 202, json={"runId": launch["runId"]})
+
+    # Even a fresh worker revision can carry the wrong stopped launch.
+    version = int(current["metadata"]["resourceVersion"])
+    stale["metadata"]["resourceVersion"] = str(version + 1)
+    worker().update(deepcopy(stale))
+    await reconcile(2)
+    held = await call(a, "GET", url)
+    assert held["status"]["phase"] == "Stopping"
+    assert not held["status"].get("startSourceRunId")
+    assert worker() == stale
+
+    current["metadata"]["resourceVersion"] = str(version + 2)
+    worker().update(current)
+    await reconcile(2)
+    stopped = await call(a, "GET", url)
+    assert stopped["status"]["phase"] == "Stopped"
+    assert stopped["runId"] == launch["runId"]
+    await call(a, "PUT", url + "/start", 202, json={"runId": launch["runId"]})
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+
+
+@pytest.mark.asyncio
 async def test_restart_requires_the_confirmed_stopped_run_when_supplied(
     platform, monkeypatch
 ):

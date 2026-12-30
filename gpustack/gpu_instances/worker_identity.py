@@ -69,13 +69,19 @@ def matches(
             return True
         return stopped_source and (stopped or row.is_stopping() or row.is_deleting())
     if stopped:
-        if row.is_starting() or source_run_id is not None:
-            if not source_run_id or source_run_id == row.run_id:
-                return False
-            expected["GPUSTACK_RUN_ID"] = source_run_id
-        else:
-            expected.pop("GPUSTACK_RUN_ID")
+        if not _matches_stopped_run(row, actual.get("GPUSTACK_RUN_ID"), source_run_id):
+            return False
+        expected.pop("GPUSTACK_RUN_ID")
     return all(actual.get(k) == v for k, v in expected.items())
+
+
+def _matches_stopped_run(
+    row: GPUInstance, actual: Optional[str], source: Optional[str]
+) -> bool:
+    """Only a pending restart can authorize a different stopped run."""
+    if row.is_starting() or source is not None:
+        return bool(source and source != row.run_id and actual == source)
+    return row.is_deleting() or actual == row.run_id
 
 
 def matches_start_source(row: GPUInstance, obj: dict) -> bool:
