@@ -13,7 +13,7 @@ ENVIRONMENT = "1" * 12 + "4" + "1" * 3 + "8" + "1" * 15
 RUN_ID = "2" * 12 + "4" + "2" * 3 + "8" + "2" * 15
 
 
-def instance(*, owner_principal_id=7):
+def instance(owner_principal_id=11):
     row = GPUInstance(
         id=1,
         name="workspace",
@@ -58,7 +58,7 @@ def quiet(run, end=NOW):
     )
 
 
-async def idle_engine(*, owner_principal_id=7):
+async def idle_engine(owner_principal_id=11):
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlmodel.ext.asyncio.session import AsyncSession
     from gpustack.schemas.gpu_instances import GPUInstanceIdleRecord
@@ -68,6 +68,6 @@ async def idle_engine(*, owner_principal_id=7):
         await conn.run_sync(GPUInstance.__table__.create)
         await conn.run_sync(GPUInstanceIdleRecord.__table__.create)
     async with AsyncSession(engine) as session:
-        session.add(instance(owner_principal_id=owner_principal_id))
+        session.add(instance(owner_principal_id))
         await session.commit()
     return engine

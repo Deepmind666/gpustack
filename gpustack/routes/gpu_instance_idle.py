@@ -47,6 +47,7 @@ async def _owned(session, ctx, instance_id, *, lock=False):
         row.deleted_at is not None
         or ctx.user.kind != PrincipalType.USER
         or not ctx.current_is_personal_scope
+        or ctx.current_principal_id != ctx.user.id
         or row.creator_id != ctx.user.id
         or row.owner_principal_id != ctx.user.id
     ):

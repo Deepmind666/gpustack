@@ -138,7 +138,7 @@ async def test_recording_is_private_durable_and_refuses_wrong_launch():
             assert unknown.missing == ("access.missing", "compute.missing")
             row.persistent_volume_id = None
             await session.flush()
-            excluded = await record(session)
+            excluded = await record(session, current_run(row, "pod"))
             assert excluded.reason == "excluded" and excluded.expected_at is None
     finally:
         await engine.dispose()
@@ -186,5 +186,45 @@ async def test_operator_points_are_bound_to_current_pod_and_never_prove_quiet():
                 assert review.reason == "unknown" and review.expected_at is None
                 assert review.last_active_at == expected
             assert "cpu" in review.missing and "access.missing" in review.missing
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("change", ["cluster", "volume", "readiness", "shared"])
+@pytest.mark.asyncio
+async def test_idle_window_does_not_survive_a_workspace_change(change):
+    engine = await idle_engine(owner_principal_id=12 if change == "shared" else 11)
+    now = NOW
+    recorder = IdleRecorder(lambda: now)
+
+    async def record(session, run):
+        compute, access = quiet(run, now)
+        return await recorder.record(
+            session, run, compute=compute, access=access, workload="workspace"
+        )
+
+    try:
+        async with AsyncSession(engine) as session:
+            row = await GPUInstance.one_by_id(session, 1)
+            first = await record(session, current_run(row, "pod"))
+            if change == "shared":
+                assert first.expected_at is None
+                return
+            assert first.expected_at == NOW + IDLE_PERIOD
+            now += MINUTE
+            if change == "readiness":
+                row.status = row.status.model_copy(update={"phase": "Stopped"})
+                await session.flush()
+                assert await record(session, RUN) is None
+                row.status = row.status.model_copy(update={"phase": "Ready"})
+            else:
+                field = {
+                    "cluster": "cluster_id",
+                    "volume": "persistent_volume_id",
+                }[change]
+                setattr(row, field, getattr(row, field) + 1)
+            await session.flush()
+            review = await record(session, current_run(row, "pod"))
+            assert review.expected_at == now + IDLE_PERIOD
     finally:
         await engine.dispose()

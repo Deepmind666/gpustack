@@ -171,7 +171,11 @@ async def test_creator_and_scope_required_even_for_admin_or_system(api):
     ]:
         user = SimpleNamespace(id=user_id, kind=kind)
         api.ctx = TenantContext(
-            user, admin, principal, None, current_is_personal_scope=principal == user_id
+            user,
+            admin,
+            principal,
+            None,
+            current_is_personal_scope=principal is not None,
         )
         assert (await api.client.get(URL)).status_code == 404
         for action in ("/continue", "/acknowledge"):
@@ -208,12 +212,20 @@ async def test_wrong_run_or_warning_and_extra_payload_are_refused(api, caplog):
     assert (await api.client.put(URL + "/continue", json=reply)).status_code == 409
 
 
-@pytest.mark.parametrize("cause", ["stale", "busy", "missing", "restart"])
+@pytest.mark.parametrize(
+    "cause", ["stale", "busy", "missing", "restart", "cluster", "volume"]
+)
 @pytest.mark.asyncio
 async def test_superseded_warning_is_not_actionable(api, cause):
     reply = await warning(api)
     if cause == "stale":
         api.now += 3 * MINUTE
+    elif cause in ("cluster", "volume"):
+        async with AsyncSession(api.engine) as session:
+            row = await GPUInstance.one_by_id(session, 1)
+            field = "cluster_id" if cause == "cluster" else "persistent_volume_id"
+            setattr(row, field, getattr(row, field) + 1)
+            await session.commit()
     elif cause == "restart":
         api.recorder = idle.IdleRecorder(idle.utc_now)
         await advance(api)
