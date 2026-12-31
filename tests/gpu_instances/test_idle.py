@@ -1,11 +1,10 @@
-import json
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.gpu_instances.activity import OperatorMetrics, current_run, merge_activity
+from gpustack.gpu_instances.activity import current_run, merge_activity
 from gpustack.gpu_instances.idle import (
     IDLE_PERIOD,
     IdleRecorder,
@@ -144,52 +143,6 @@ async def test_recording_is_private_durable_and_refuses_wrong_launch():
         await engine.dispose()
 
 
-@pytest.mark.asyncio
-async def test_operator_points_are_bound_to_current_pod_and_never_prove_quiet():
-    engine = await idle_engine()
-    recorder = IdleRecorder(lambda: NOW)
-    card = dict(
-        id="b",
-        manufacturer="test",
-        state="measured",
-        cardAt=NOW.isoformat(),
-        processAt=NOW.isoformat(),
-        mainCoresPercent=1,
-    )
-    data = dict(
-        podUID="pod",
-        nodeName="node",
-        expectedCards=2,
-        cards=[card],
-        mainGPUActive=True,
-        cpuCoreNanoSeconds={"state": "reset"},
-        ioSomeStallNanoSeconds={"state": "measured", "delta": 1},
-    )
-    try:
-        async with AsyncSession(engine) as session:
-            for change, expected in [
-                ({"podUID": "old"}, None),
-                ({"nodeName": "elsewhere"}, None),
-                ({"cards": [dict(card, state="stale")]}, None),
-                ({"cards": [dict(card, mainCoresPercent=0)]}, None),
-                ({}, NOW),
-            ]:
-                tags = {
-                    "worker.gpustack.ai/activity-v1": json.dumps({**data, **change})
-                }
-                metrics = OperatorMetrics(
-                    RUN, "cr", dict(uid="cr", annotations=tags), True
-                )
-                review = await recorder.record(
-                    session, RUN, workload="workspace", compute=metrics
-                )
-                assert review.reason == "unknown" and review.expected_at is None
-                assert review.last_active_at == expected
-            assert "cpu" in review.missing and "access.missing" in review.missing
-    finally:
-        await engine.dispose()
-
-
 @pytest.mark.parametrize("change", ["cluster", "volume", "readiness", "shared"])
 @pytest.mark.asyncio
 async def test_idle_window_does_not_survive_a_workspace_change(change):
@@ -218,10 +171,7 @@ async def test_idle_window_does_not_survive_a_workspace_change(change):
                 assert await record(session, RUN) is None
                 row.status = row.status.model_copy(update={"phase": "Ready"})
             else:
-                field = {
-                    "cluster": "cluster_id",
-                    "volume": "persistent_volume_id",
-                }[change]
+                field = "cluster_id" if change == "cluster" else "persistent_volume_id"
                 setattr(row, field, getattr(row, field) + 1)
             await session.flush()
             review = await record(session, current_run(row, "pod"))

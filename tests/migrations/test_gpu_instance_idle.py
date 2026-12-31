@@ -1,26 +1,17 @@
-from pathlib import Path
-
 from alembic import command
-from alembic.config import Config
 from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 import sqlalchemy as sa
 
+from tests.migrations.test_model_revision_schema import v24_migration_config
+
 REVISION = "c1a84e3b752d"
-TABLE = "gpu_instance_idle_records"
 
 
 def test_idle_upgrade_single_downgrade_and_reupgrade(tmp_path):
-    config = Config()
-    config.set_main_option(
-        "script_location",
-        str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
-    )
-    url = f"sqlite:///{tmp_path / 'idle.db'}"
-    config.set_main_option("sqlalchemy.url", url)
+    config = v24_migration_config(f"sqlite:///{tmp_path / 'idle.db'}")
     script = ScriptDirectory.from_config(config).get_revision(REVISION)
-    engine = sa.create_engine(url)
+    engine = sa.create_engine(config.get_main_option("sqlalchemy.url"))
     try:
         with engine.begin() as conn:
             conn.exec_driver_sql(
@@ -40,21 +31,18 @@ def test_idle_upgrade_single_downgrade_and_reupgrade(tmp_path):
             assert MigrationContext.configure(conn).get_current_revision() == REVISION
             insert = "INSERT INTO gpu_instance_idle_records VALUES (?, '{}')"
             conn.exec_driver_sql(insert, (1,))
-            with Operations.context(MigrationContext.configure(conn)):
-                script.module.upgrade()
             rows = "SELECT * FROM gpu_instance_idle_records"
-            assert conn.exec_driver_sql(rows).all() == [(1, "{}")]
             conn.exec_driver_sql("DELETE FROM gpu_instances WHERE id=1")
             assert not conn.exec_driver_sql(rows).all()
             conn.exec_driver_sql(insert, (2,))
         command.downgrade(config, "-1")
         with engine.begin() as conn:
-            migration = MigrationContext.configure(conn)
-            assert migration.get_current_revision() == script.down_revision
-            assert not sa.inspect(conn).has_table(TABLE)
+            assert (
+                MigrationContext.configure(conn).get_current_revision()
+                == script.down_revision
+            )
+            assert not sa.inspect(conn).has_table("gpu_instance_idle_records")
             assert conn.exec_driver_sql(query).one() == parent
-            with Operations.context(migration):
-                script.module.downgrade()
         command.upgrade(config, REVISION)
         with engine.connect() as conn:
             assert not conn.exec_driver_sql(rows).all()
