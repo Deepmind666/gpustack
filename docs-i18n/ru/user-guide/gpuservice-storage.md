@@ -92,3 +92,7 @@ GPUStack управляет несколькими кластерами Kubernet
 - `systemDiskPersistent`, `system_disk_origin`
 - `GPUSTACK_SYSTEM_DISK_ORIGIN`, `GPUSTACK_ENVIRONMENT_ID`, `GPUSTACK_RUN_ID`, `GPUSTACK_DISK_DESCRIPTOR`
 - `/workspace`
+
+В одном кластере на личную учётную запись можно создать до двух экземпляров с постоянным системным диском. Остановка сохраняет место, перезапуск использует его повторно. Место освобождается после завершения удаления. Укажите в Operator 50 GiB на диск и ограничьте личное пространство имён двумя томами суммарно до 100 GiB. Фактический размер ограничивает хранилище. Личный том учитывается отдельно. Локальное место выделяет платформа, поэтому опустите `spec.resources.localStorage`.
+
+Проверка готовности возвращает `system_disk_persistent` и `system_disk_creation_paused`. При включённой политике `GPUSTACK_SYSTEM_DISK_ALLOW_NEW=false` приостанавливает создание, сохраняя возможность перезапуска. При создании можно передать один заголовок `X-Expected-System-Disk` со значением `persistent` или `temporary`. При паузе, превышении лимита или изменении политики сервер отвечает HTTP 409 с `details.code` равным соответственно `system_disk_creation_paused`, `system_disk_limit_exceeded` или `system_disk_policy_changed`. При изменении политики обновите данные и запросите подтверждение повторно.

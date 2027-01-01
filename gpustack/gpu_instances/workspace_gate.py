@@ -35,6 +35,8 @@ class Registration(BaseModel):
 class Readiness(BaseModel):
     cluster_id: int
     enabled: bool = True
+    system_disk_persistent: bool = False
+    system_disk_creation_paused: bool = False
     mount_path: Optional[str] = "/workspace"
     binding: Optional[Registration] = None
     quota_status: str = "unknown"
@@ -90,7 +92,11 @@ async def _verify(session, policy, pv, result, ops):
 
 async def assess(session, owner, policy, ops=None):
     cid = policy.cluster_id
-    result = Readiness(cluster_id=cid)
+    result = Readiness(
+        cluster_id=cid,
+        system_disk_persistent=system_disk.enabled(),
+        system_disk_creation_paused=system_disk.creation_paused(),
+    )
     try:
         report = await ws.preview(session, owner, cid)
     except ValueError:
