@@ -36,32 +36,35 @@ def validate_resources(
     count = resources.accelerator
     if not pool.acceleratable and count not in (None, "0"):
         raise InvalidException(message="This instance type has no accelerators")
-    cards = 1
+    units = 1
     if pool.acceleratable and count is not None:
-        cards = _positive("accelerator", count)
+        units = _positive("accelerator", count)
     if (
         resources.accelerator_sliced_memory_percentage
         or resources.accelerator_sliced_cores_percentage
         or resources.accelerator_partitioned_profile
-    ) and (not pool.acceleratable or cards != 1):
+    ) and (not pool.acceleratable or units != 1):
         raise InvalidException(message="Slices and partitions require one card")
     for field, suffix in (("cpu", ""), ("ram", "Gi")):
         value = getattr(resources, field)
         if value is None:
             continue
-        _positive(field, value, suffix)
+        requested = _positive(field, value, suffix)
+        if field == "cpu" and not pool.acceleratable:
+            units = requested  # CPU-only pools allocate one RAM unit per CPU.
+            continue
         unit = getattr(pool.unit_resources, field, None)
-        if unit is None and not pool.acceleratable:
+        if unit is None:
             continue
         try:
-            bound = parse_quantity(unit or "0") * cards
+            bound = parse_quantity(unit) * units
         except (ValueError, DecimalException):
             bound = None
         if bound is None or not bound.is_finite() or bound <= 0:
             raise InvalidException(message=f"Invalid instance type {field} unit")
         if parse_quantity(value) > bound:
             raise InvalidException(
-                message=f"spec.resources.{field} exceeds type limit ({cards} x {unit})"
+                message=f"spec.resources.{field} exceeds type limit ({units} x {unit})"
             )
 
 
@@ -69,15 +72,14 @@ _REJECTED = "Resource request rejected: "
 
 
 def admission_rejection(error: Exception) -> Optional[str]:
-    if isinstance(error, ApiException) and error.status == 422:
-        body = str(error.body or error.reason)
-        if "spec.resources" in body:
-            if "no single eligible node" in body:
-                return (
-                    _REJECTED + "no single eligible node can fit the cards, CPU and RAM"
-                )
-            return _REJECTED + "invalid resources or instance type capacity exceeded"
-    return None
+    if not isinstance(error, ApiException) or error.status != 422:
+        return None
+    body = str(error.body or error.reason)
+    if "spec.resources" not in body:
+        return None
+    if "no single eligible node" in body:
+        return _REJECTED + "no single eligible node can fit the cards, CPU and RAM"
+    return _REJECTED + "invalid resources or instance type capacity exceeded"
 
 
 class ContainerResources(BaseModel):

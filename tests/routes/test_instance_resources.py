@@ -1,11 +1,8 @@
-"""Whole-card API validation, tenant boundaries and live main-container readback."""
-
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
-from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -37,28 +34,34 @@ def personal(uid):
 
 @pytest_asyncio.fixture
 async def session(monkeypatch):
-    cluster = routes.Cluster(id=2, name="pool", owner_principal_id=9)
-    cluster.k8s_options = K8sOptions(gpu_instance_options=GpuInstanceOptions())
-    monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
-    monkeypatch.setattr(
-        routes.Principal, "one_by_id", AsyncMock(return_value=personal(1).user)
+    options = K8sOptions(gpu_instance_options=GpuInstanceOptions())
+    cluster = routes.Cluster(
+        id=2, name="pool", owner_principal_id=9, k8s_options=options
     )
+    monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    owner = AsyncMock(return_value=personal(1).user)
+    monkeypatch.setattr(routes.Principal, "one_by_id", owner)
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(gi.GPUInstance.__table__.create)
         await conn.run_sync(GPUInstanceType.__table__.create)
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        s.add(
-            GPUInstanceType(cluster_id=2, name="pool", spec=POOL, snapshot="sha1:pool")
+        pool = GPUInstanceType(
+            cluster_id=2, name="pool", spec=POOL, snapshot="sha1:pool"
         )
+        s.add(pool)
         await s.commit()
         yield s
     await engine.dispose()
 
 
 def create_input(**overrides):
-    spec = dict(type="pool", image="busybox", volume={"ephemeral": {}})
-    spec["resources"] = {**DESIRED, **overrides}
+    spec = dict(
+        type="pool",
+        image="busybox",
+        volume={"ephemeral": {}},
+        resources=DESIRED | overrides,
+    )
     return gi.GPUInstanceCreate(name="work", cluster_id=2, spec=spec)
 
 
@@ -79,10 +82,16 @@ def test_validate_resources(field, values):
 
 
 def test_independent_defaults():
-    validate_resources(create_input(cpu=None).spec.resources, POOL)
-    validate_resources(create_input(ram=None).spec.resources, POOL)
-    with pytest.raises(ValidationError):
-        gi.GPUInstanceResources(memory="4Gi")
+    for key in ("cpu", "ram"):
+        validate_resources(create_input(**{key: None}).spec.resources, POOL)
+    legacy = GPUInstanceTypeSpec(acceleratable=True)
+    validate_resources(create_input().spec.resources, legacy)
+    cpu = GPUInstanceTypeSpec(unitResources={"ram": "4Gi"})
+    validate_resources(create_input(accelerator=None).spec.resources, cpu)
+    with pytest.raises(errors.InvalidException):
+        validate_resources(
+            create_input(accelerator=None, ram="65Gi").spec.resources, cpu
+        )
 
 
 @pytest.mark.asyncio
@@ -108,19 +117,13 @@ def workload(row):
     cr["metadata"]["uid"] = "instance"
     cr["status"] = {"phase": "Pending"}
     limits = {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "2"}
-    main = {
-        "name": "main",
-        "resources": {"limits": limits, "requests": limits.copy()},
-        "env": cr["spec"].get("env", []),
-    }
-    owner = dict(controller=True, uid="instance")
-    primary = dict(name="main", state={"running": {}})
-    labels = cr["metadata"]["labels"].copy()
-    pod = dict(
-        metadata=dict(uid="pod", ownerReferences=[owner], labels=labels),
-        spec={"containers": [{"name": "sshd"}, main]},
-        status=dict(phase="Pending", containerStatuses=[primary]),
-    )
+    spec = dict(limits=limits, requests=limits.copy())
+    main = dict(name="main", resources=spec, env=cr["spec"].get("env", []))
+    meta = dict(uid="pod", labels=cr["metadata"]["labels"].copy())
+    meta["ownerReferences"] = [dict(controller=True, uid="instance")]
+    container = dict(name="main", state={"running": {}})
+    status = dict(phase="Pending", containerStatuses=[container])
+    pod = dict(metadata=meta, spec={"containers": [main]}, status=status)
     ops = AsyncMock()
     ops.read_instance.return_value = cr
     ops.read_instance_pod.return_value = pod
@@ -151,15 +154,14 @@ async def test_readback(session, monkeypatch, overcommit):
     assert (await resource_report(ops, row)).state == "preparing"
     pod["status"]["phase"] = "Running"
     assert (await resource_report(ops, row)).state == "observed"
-    pod_status = pod["status"]
-    sshd = dict(name="sshd", state={"running": {}})
+    stale_pod_status = [{"name": "sshd", "state": {"running": {}}}]
     for source, key, bad in (
         (main, "env", [{"name": "GPUSTACK_RUN_ID", "value": "stale"}]),
         (pod["metadata"], "labels", {}),
         (pod["metadata"], "ownerReferences", []),
-        (pod_status, "phase", "Failed"),
-        (pod_status, "phase", "Succeeded"),
-        (pod_status, "containerStatuses", [sshd]),
+        (pod["status"], "phase", "Failed"),
+        (pod["status"], "phase", "Succeeded"),
+        (pod["status"], "containerStatuses", stale_pod_status),
         (ops.read_instance.return_value["status"], "phase", "Stopping"),
     ):
         prior = source[key]

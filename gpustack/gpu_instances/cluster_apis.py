@@ -15,7 +15,7 @@ from .cluster_apis_util import (
 )
 
 from gpustack.k8s.pod_security import NAMESPACE_LABELS
-from gpustack.schemas.gpu_instances import KUBERES_RUN_ID_LABEL
+from gpustack.schemas.gpu_instances import GPUInstanceResources, KUBERES_RUN_ID_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -903,15 +903,10 @@ class ClusterOps:
         body = {**spec, "stop": False} if spec is not None else {"stop": False}
         if spec and "type" in spec:
             # Clear resource fields omitted by the full spec update.
-            body["resources"] = {
-                "cpu": None,
-                "ram": None,
-                "accelerator": None,
-                "acceleratorSlicedMemoryPercentage": None,
-                "acceleratorSlicedCoresPercentage": None,
-                "acceleratorPartitionedProfile": None,
-                **(spec.get("resources") or {}),
-            }
+            defaults = GPUInstanceResources().model_dump(
+                by_alias=True, exclude={"local_storage"}
+            )
+            body["resources"] = defaults | (spec.get("resources") or {})
         return await self._patch_spec(
             _INSTANCE, name, body, resource_version=resource_version, run_id=run_id
         )
