@@ -72,6 +72,7 @@ from gpustack.routes import (
     gpu_instances,
     gpu_instance_idle,
     personal_work_volumes,
+    gpu_occupancy,
 )
 
 from gpustack.api.exceptions import error_responses, openai_api_error_responses
@@ -417,6 +418,11 @@ tenant_routers = model_routers + [
         "router": personal_work_volumes.router,
         "prefix": "/personal-work-volumes",
         "tags": ["Personal Work Volumes"],
+    },
+    {
+        "router": gpu_occupancy.router,
+        "prefix": "/gpu-occupancy",
+        "tags": ["GPU Occupancy"],
     },
     {"router": assistant.router, "prefix": "/assistant", "tags": ["Assistant"]},
     {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
