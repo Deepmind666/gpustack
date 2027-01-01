@@ -982,8 +982,9 @@ class GPUInstanceUpdate(GPUInstanceBase):
     The client PUTs the whole desired spec (every field except the instance
     ``name``). ``sshPublicKeys`` may change from any phase; changing any other
     field requires the instance to be Stopped and takes effect on the next
-    ``/start``. When ``spec.volume`` changes it is re-resolved to the
-    ``persistent_volume_id`` FK.
+    ``/start``. A stopped edit keeps the original volume, ephemeral capacity
+    and persistent mount path. A legacy template may become a reference
+    to the same volume.
     """
 
 

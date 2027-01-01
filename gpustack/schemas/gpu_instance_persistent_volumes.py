@@ -88,6 +88,14 @@ class GPUInstancePersistentVolumeStatus(BaseModel):
     """
 
 
+class GPUInstancePersistentVolumeStoredStatus(GPUInstancePersistentVolumeStatus):
+    """Controller-only fields in the existing status JSON, outside the public schema."""
+
+    model_config = ConfigDict(from_attributes=True)
+    quota_cluster_id: Optional[int] = None
+    quota_pvc_uid: Optional[str] = None
+
+
 class GPUInstancePersistentVolumeBase(SQLModel):
     """
     Base model for GPU instance persistent volumes, containing common fields.
@@ -197,7 +205,7 @@ class GPUInstancePersistentVolume(
     """
 
     status: Optional[GPUInstancePersistentVolumeStatus] = Field(
-        sa_type=pydantic_column_type(GPUInstancePersistentVolumeStatus),
+        sa_type=pydantic_column_type(GPUInstancePersistentVolumeStoredStatus),
         default=None,
     )
     """
